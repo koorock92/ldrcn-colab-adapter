@@ -224,6 +224,7 @@ def main():
     last_log_time = time.monotonic()
     log(metrics, event="start", epoch=epoch, shard=shard, batch=batch, step=step,
         epochs=train_opt["epochs"], shards=len(partitions), total_steps=total_steps,
+        train_cache_names=[source.name for source in partitions] if args.cache_dir else [],
         device=str(device), amp=args.amp, best_psnr_y=best)
 
     def on_batch(completed_batch, loss):

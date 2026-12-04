@@ -5,7 +5,7 @@
 1. 開啟 [Colab 訓練筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段並掛載 Drive。
 2. 準備環境。這格會同步公開 repo，缺少套件時才安裝。
 3. 直接編輯 YAML 格。設定 data_mode、data、cache_dir、runs_root、name、resume 和訓練參數。輸出位於 runs_root/name。resume 可填 auto、none 或 checkpoint 路徑。修改訓練設定時用新 name，既有 checkpoint 會比對設定。
-4. 啟動正式訓練。面板顯示總進度、目前分片和 batch、loss、LR、剩餘時間、Y-PSNR 與存檔步數。第一個分片到位就開始訓練，背景預抓下一個；同一台 VM 續跑時會重用已搬好的分片。
+4. 啟動正式訓練。面板顯示總進度、目前分片和 batch、loss、LR、剩餘時間、Y-PSNR 與存檔步數。另一條進度顯示正在搬的分片、GB、速度、剩餘時間及快取命中。第一個分片到位就開始訓練，背景預抓下一個；同一台 VM 續跑時會重用已搬好的分片。
 
 使用 Colab 既有的 PyTorch、NumPy 與 Pillow。環境格只在缺少 PyYAML、tqdm 或 lmdb 時安裝。資料已解壓時可用 folder 模式，讓 data 指向 Colab 本機磁碟。
 
