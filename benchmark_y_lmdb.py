@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import random
+import shutil
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
@@ -68,6 +69,53 @@ def make_comparison(source, png_dir, y_dir, count, seed):
             dst_y.put(TRAIN_LIST, listing)
     print(json.dumps(dict(event="preparation", seconds=round(perf_counter() - start, 2),
                           png_bytes=png_bytes, y32_bytes=y_bytes)), flush=True)
+    return selected
+
+
+def export_y_cache(y_dir, destination, source, names, seed):
+    """Publish the generated LMDB and its processing notes together."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(f"Destination already exists: {destination}")
+    with TemporaryDirectory(prefix=".ldrcn-y32-export-", dir=destination.parent) as folder:
+        staged = Path(folder) / destination.name
+        staged.mkdir()
+        print(f"Saving {len(names)} Y32 clips to {destination}", flush=True)
+        original = y_dir / "data.mdb"
+        exported = staged / "data.mdb"
+        shutil.copyfile(original, exported)
+        if exported.stat().st_size != original.stat().st_size:
+            raise OSError("Exported LMDB byte count differs from the local copy")
+        with open_read(staged) as env, env.begin() as txn:
+            if txn.get(TRAIN_LIST).decode().splitlines() != names:
+                raise ValueError("Exported LMDB clip list differs from the local copy")
+            if len(txn.get(names[-1].encode())) != int(np.prod(Y_SHAPE)) * 4:
+                raise ValueError("Exported LMDB has an invalid final Y32 record")
+        (staged / "processing.txt").write_text(
+            f"""LDRCN Y-only LMDB 測試樣本
+
+來源分片  {source}
+樣本數  {len(names)} 段訓練序列，每段 7 幀
+抽樣方式  Python random.Random({seed}) 選取序列，再按原始清單順序寫入
+包含檔案  data.mdb、samples.txt、processing.txt
+
+將原始 RGB PNG 解碼後逐像素轉成 BT.601 limited-range Y。
+採用與目前 LDRCN 資料讀取器相同的浮點公式。
+Y = (16 + (65.481 R + 128.553 G + 24.966 B) / 255) / 255
+R、G、B 使用原始 0–255 值，Y 保留為 little-endian float32。
+
+每段包含完整的 [7, 256, 448] 浮點 Y，依 C-order 存成原始 bytes。
+LMDB 中以序列名稱查詢資料，__lists__/sep_trainlist.txt 保存序列清單。
+製作 LMDB 時保留原尺寸，沒有先裁切、旋轉、鏡射、下採樣或轉為 8-bit。
+這些資料增強仍在讀取時執行。測試採 HR 128×128、×2 antialiased bicubic。
+寫出前抽查首、中、尾三段，裁切後的 LR 與 HR 張量均與原讀取流程逐值一致。
+
+此資料夾只包含 I/O 測試子集。正式訓練原分片留在原位置。
+""", encoding="utf-8",
+        )
+        (staged / "samples.txt").write_text("\n".join(names) + "\n", encoding="utf-8")
+        staged.rename(destination)
+    print(f"Saved verified Y32 LMDB and processing.txt: {destination}", flush=True)
 
 
 class FloatYDataset(Dataset):
@@ -130,6 +178,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shard", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, default=Path("/content"))
+    parser.add_argument("--export-dir", type=Path, help="Save the sampled Y32 LMDB plus processing notes")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--warmup", type=int, default=4)
@@ -144,7 +193,7 @@ def main():
     print(f"CPU-only I/O benchmark, {cpus} logical CPUs available, {args.workers} workers", flush=True)
     with TemporaryDirectory(prefix="ldrcn-io-", dir=args.work_dir) as work:
         png_dir, y_dir = Path(work) / "png.lmdb", Path(work) / "y32.lmdb"
-        make_comparison(args.shard, png_dir, y_dir, count, args.seed)
+        names = make_comparison(args.shard, png_dir, y_dir, count, args.seed)
         png = VideoDataset(png_dir, kind="lmdb", split="train", scale=2, crop=128, seed=args.seed)
         raw = FloatYDataset(y_dir, seed=args.seed)
         try:
@@ -155,6 +204,8 @@ def main():
             png.close()
             raw.close()
         print("Original PNG and cached Y32 produce exactly equal LR and HR samples", flush=True)
+        if args.export_dir is not None:
+            export_y_cache(y_dir, args.export_dir, args.shard, names, args.seed)
         try:
             png_time = measure(png, args)
             raw_time = measure(raw, args)
