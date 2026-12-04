@@ -16,6 +16,7 @@ datasets:
     gt_size: 128
     batch_size_per_gpu: 16
     num_worker_per_gpu: 2
+    prefetch_factor: 2
 
 train:
   epochs: 120

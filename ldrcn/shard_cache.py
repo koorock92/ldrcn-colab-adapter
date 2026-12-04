@@ -40,14 +40,34 @@ class ShardCache:
         self.prefetch(source)
         return self.pending.pop(source).result()
 
-    def _stage(self, source):
+    def _target(self, source):
         data = source / "data.mdb"
         original = data.stat()
         fingerprint = f"{data.resolve()}:{original.st_size}:{original.st_mtime_ns}"
         key = sha256(fingerprint.encode()).hexdigest()[:24]
-        folder = self.directory / f"{source.name}-{key}"
-        final = folder / "data.mdb"
-        if final.is_file() and final.stat().st_size == original.st_size:
+        return self.directory / f"{source.name}-{key}" / "data.mdb", original
+
+    @staticmethod
+    def _complete(target, size):
+        try:
+            return target.stat().st_size == size and target.is_file()
+        except FileNotFoundError:
+            return False
+
+    def is_cached(self, source):
+        if self.directory is None:
+            return False
+        try:
+            target, original = self._target(source)
+            return self._complete(target, original.st_size)
+        except FileNotFoundError:
+            return False
+
+    def _stage(self, source):
+        data = source / "data.mdb"
+        final, original = self._target(source)
+        folder = final.parent
+        if self._complete(final, original.st_size):
             report_shard(source.name, "hit", original.st_size, original.st_size)
             return folder
 

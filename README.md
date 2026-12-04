@@ -11,6 +11,8 @@
 
 正式分片快取需要足以容納全部訓練和驗證分片的本機磁碟。Colab 換 VM 後，分片會逐步重新搬入新 VM，Drive 上的 checkpoint 可繼續使用。
 
+續跑時可在 YAML 調整 `datasets.train.num_worker_per_gpu` 和 `prefetch_factor`。這兩項控制資料讀取並行度，樣本與增強仍使用相同的索引和 seed。面板會顯示實際 DataLoader 等待時間、各分片快取與本輪完成狀態，以及下次驗證的 epoch。
+
     python train_colab.py --data /content/vimeo_septuplet --output /path/to/run
     python train_colab.py --shards-root /path/to/rrn-shards --cache-dir /content/ldrcn-cache --output /path/to/run
 

@@ -79,15 +79,21 @@ def make_scaler(enabled):
     return torch.cuda.amp.GradScaler(enabled=enabled)
 
 
-def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, device,
+def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, prefetch_factor, device,
                     seed, skip, on_batch, description, progress_file):
     order = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(seed)).tolist()
     remaining = order[skip * batch_size:]
+    worker_options = {"prefetch_factor": prefetch_factor} if workers else {}
     loader = DataLoader(dataset, sampler=remaining, batch_size=batch_size,
-                        num_workers=workers, pin_memory=device.type == "cuda")
+                        num_workers=workers, pin_memory=device.type == "cuda",
+                        **worker_options)
+    total_batches = ceil(len(dataset) / batch_size)
+    progress_reported = 0.0
+    if progress_file is not None:
+        print(json.dumps(dict(event="shard_batches", batch=skip, batches=total_batches)), flush=True)
     model.train()
-    with tqdm(total=ceil(len(dataset) / batch_size), initial=skip, desc=description,
-              unit="batch", mininterval=1, ascii=True, file=progress_file) as progress:
+    with tqdm(total=total_batches, initial=skip, desc=description,
+              unit="batch", mininterval=1, ascii=True, disable=progress_file is not None) as progress:
         fetch_started = time.perf_counter()
         for batch, (lr, hr) in enumerate(loader, start=skip + 1):
             data_wait = time.perf_counter() - fetch_started
@@ -104,6 +110,10 @@ def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, d
             if status:
                 progress.set_postfix(status, refresh=False)
             progress.update()
+            now = time.perf_counter()
+            if progress_file is not None and (now - progress_reported >= 1 or batch == total_batches or stop):
+                print(json.dumps(dict(event="shard_batches", batch=batch, batches=total_batches)), flush=True)
+                progress_reported = now
             if stop:
                 return True
             fetch_started = time.perf_counter()
@@ -145,7 +155,13 @@ def main():
     val_opt = opt["val"]
     scale = opt["network_g"]["scale"]
     seed = opt["manual_seed"]
-    workers = data_opt["num_worker_per_gpu"] if args.workers is None else args.workers
+    configured_workers = data_opt.pop("num_worker_per_gpu", 2)
+    workers = configured_workers if args.workers is None else args.workers
+    prefetch_factor = data_opt.pop("prefetch_factor", 2)
+    if type(workers) is not int or workers < 0:
+        raise ValueError("num_worker_per_gpu must be a nonnegative integer")
+    if type(prefetch_factor) is not int or prefetch_factor < 1:
+        raise ValueError("prefetch_factor must be a positive integer")
     torch.manual_seed(seed)
     device = torch.device(("cuda" if torch.cuda.is_available() else "cpu")
                           if args.device == "auto" else args.device)
@@ -204,7 +220,11 @@ def main():
     if args.resume:
         # Only load a checkpoint you created or trust.
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
-        if checkpoint["signature"] != signature:
+        saved_signature = checkpoint["signature"]
+        saved_data_opt = saved_signature["options"]["datasets"]["train"]
+        saved_data_opt.pop("num_worker_per_gpu", None)
+        saved_data_opt.pop("prefetch_factor", None)
+        if saved_signature != signature:
             raise ValueError("Resume requires the same resolved experiment settings and data source")
         model.load_state_dict(checkpoint["model"])
         optimizer.load_state_dict(checkpoint["optimizer"])
@@ -212,7 +232,8 @@ def main():
         scaler.load_state_dict(checkpoint["scaler"])
         epoch, shard, batch, step = checkpoint["cursor"]
         best = checkpoint["best_psnr"]
-    (output / "options.yml").write_text(yaml.safe_dump(signature, sort_keys=False), encoding="utf-8")
+    resolved = {**signature, "loader": dict(num_worker_per_gpu=workers, prefetch_factor=prefetch_factor)}
+    (output / "options.yml").write_text(yaml.safe_dump(resolved, sort_keys=False), encoding="utf-8")
 
     def save(name="last.pt"):
         save_checkpoint(output / name, dict(
@@ -228,7 +249,11 @@ def main():
     interval_data_wait = 0.0
     log(metrics, event="start", epoch=epoch, shard=shard, batch=batch, step=step,
         epochs=train_opt["epochs"], shards=len(partitions), total_steps=total_steps,
+        train_names=[source.name for source in partitions],
         train_cache_names=[source.name for source in partitions] if args.cache_dir else [],
+        validation_name=val_source.name if args.cache_dir else None,
+        val_epoch_freq=val_opt["epoch_freq"], val_max_samples=val_opt["max_samples"],
+        workers=workers, prefetch_factor=prefetch_factor,
         device=str(device), amp=args.amp, best_psnr_y=best)
 
     def on_batch(completed_batch, loss, data_wait):
@@ -255,12 +280,18 @@ def main():
         return stop, status
 
     with ShardCache(args.cache_dir) as cache:
+        if args.cache_dir:
+            cached = [source.name for source in [*partitions, val_source] if cache.is_cached(source)]
+            log(metrics, event="cache_inventory", ready=cached)
         while epoch <= train_opt["epochs"]:
             order = list(range(len(partitions)))
             random.Random(seed + epoch).shuffle(order)
+            log(metrics, event="epoch_order", epoch=epoch,
+                order=[partitions[index].name for index in order], completed=shard)
             while shard < len(order):
                 index = order[shard]
-                log(metrics, event="partition", epoch=epoch, shard=shard, source=str(partitions[index]))
+                log(metrics, event="partition", epoch=epoch, shard=shard, source=str(partitions[index]),
+                    batch=batch, step=step)
                 partition_seed = seed + epoch * 1000003 + index * 10000019
                 staged = cache.get(partitions[index])
                 if shard + 1 < len(order):
@@ -273,6 +304,7 @@ def main():
                 try:
                     stop = train_partition(model, optimizer, scaler, dataset,
                                            batch_size=data_opt["batch_size_per_gpu"], workers=workers,
+                                           prefetch_factor=prefetch_factor,
                                            device=device, seed=partition_seed, skip=batch, on_batch=on_batch,
                                            description=f"Epoch {epoch}/{train_opt['epochs']} shard {shard + 1}/{len(order)}",
                                            progress_file=progress_file)
@@ -283,6 +315,7 @@ def main():
                 shard += 1
                 batch = 0
                 save()
+                log(metrics, event="partition_done", epoch=epoch, name=partitions[index].name, step=step)
 
             improved = False
             if epoch % val_opt["epoch_freq"] == 0:

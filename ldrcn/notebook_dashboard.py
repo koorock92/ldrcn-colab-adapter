@@ -17,6 +17,11 @@ class TrainingDashboard:
         self.progress = ""
         self.staging = None
         self.ready_shards = set()
+        self.cache_status = {}
+        self.trained_shards = set()
+        self.active_shard = None
+        self.shard_batches = None
+        self.shard_start_step = 0
         self.status = "啟動中"
 
     def consume(self, line):
@@ -32,8 +37,26 @@ class TrainingDashboard:
         kind = event.get("event")
         if kind == "shard_cache":
             self.staging = event
+            self.cache_status[event["name"]] = event["status"]
             if event["status"] in ("ready", "hit"):
                 self.ready_shards.add(event["name"])
+            return True
+        if kind == "cache_inventory":
+            self.ready_shards.update(event["ready"])
+            return True
+        if kind == "epoch_order":
+            self.state["epoch"] = event["epoch"]
+            self.state["order"] = event["order"]
+            self.trained_shards = set(event["order"][:event["completed"]])
+            self.active_shard = self.shard_batches = None
+            return True
+        if kind == "partition_done":
+            self.trained_shards.add(event["name"])
+            self.state["step"] = event["step"]
+            return True
+        if kind == "shard_batches":
+            self.shard_batches = (event["batch"], event["batches"])
+            self.state["step"] = self.shard_start_step + event["batch"]
             return True
         if kind == "checkpoint":
             if event["name"] == "last.pt":
@@ -46,13 +69,69 @@ class TrainingDashboard:
                 self.state["checkpoint_step"] = event["step"]
         elif kind == "partition":
             self.status = Path(event["source"]).name
+            self.active_shard = self.status
+            self.shard_start_step = event["step"] - event["batch"]
+            self.shard_batches = None
             self.progress = ""
         elif kind == "validating":
             self.status = "驗證 Y-PSNR"
+            self.active_shard = self.shard_batches = None
             self.progress = ""
+        elif kind == "validation":
+            self.status = "驗證完成"
+            self.state["last_val_epoch"] = event["epoch"]
         elif kind == "done":
             self.status = "訓練完成"
         return True
+
+    def validation_html(self):
+        state = self.state
+        freq = state.get("val_epoch_freq")
+        if not freq:
+            return ""
+        earliest = max(state.get("epoch", 1), state.get("last_val_epoch", 0) + 1)
+        next_epoch = ((earliest + freq - 1) // freq) * freq
+        next_label = f"下一次第 {next_epoch} 輪結束後" if next_epoch <= state["epochs"] else "已無後續排程"
+        clips = state.get("val_max_samples")
+        limit = f" · 最多 {clips} 段" if clips is not None else ""
+        return f"<div>驗證 · 每 {freq} 輪結束後{limit} · {next_label}</div>"
+
+    def shard_list_html(self):
+        state = self.state
+        names = state.get("order", state.get("train_names", []))
+        validation = state.get("validation_name")
+        row_names = [*names, validation] if validation else names
+        if not row_names:
+            return ""
+        local_cache = bool(state.get("train_cache_names"))
+        rows = []
+        for name in row_names:
+            phase = self.cache_status.get(name)
+            if name in self.ready_shards:
+                cache = "已載入"
+            elif phase in ("copying", "failed", "stopped"):
+                cache = {"copying": "載入中", "failed": "載入失敗", "stopped": "載入中斷"}[phase]
+            else:
+                cache = "未載入" if local_cache else "直接讀取"
+            if name == validation:
+                training = "驗證資料"
+            elif name in self.trained_shards:
+                training = "已完成並存檔"
+            elif name == self.active_shard:
+                training = "訓練中" if self.shard_batches is not None else "等待資料"
+            else:
+                training = "待訓練"
+            rows.append(f"<tr><td>{escape(name)}</td><td>{cache}</td><td>{training}</td></tr>")
+        return ("<table><thead><tr><th>分片</th><th>本機快取</th><th>本輪狀態</th></tr>"
+                f"</thead><tbody>{''.join(rows)}</tbody></table>")
+
+    def batch_html(self):
+        if self.shard_batches is None:
+            return ""
+        batch, total = self.shard_batches
+        percent = min(100, 100 * batch / total) if total else 0
+        return f"""<div>目前訓練分片 · {batch:,}/{total:,} batches ({percent:.1f}%)</div>
+<progress aria-label="目前訓練分片進度" value="{percent}" max="100" style="width:100%"></progress>"""
 
     def staging_html(self):
         names = set(self.state.get("train_cache_names", []))
@@ -92,18 +171,22 @@ class TrainingDashboard:
         return f"""
 <div style="font:14px ui-monospace,monospace;line-height:1.7;padding:14px;border:1px solid #94a3b8;border-radius:8px">
   <strong>LDRCN · {escape(self.name)} · {precision} · {escape(self.status)}</strong>
-  <div>Epoch {state.get('epoch', '—')}/{state.get('epochs', '—')}
+  <div>總訓練 · Epoch {state.get('epoch', '—')}/{state.get('epochs', '—')}
     · Shard {shard}/{state.get('shards', '—')}
     · Step {step:,}/{total:,} ({percent:.1f}%)</div>
   <progress aria-label="總訓練進度" value="{percent}" max="100" style="width:100%"></progress>
   <div>Loss {format_metric(state.get('loss'))} · LR {format_metric(state.get('lr'))}
-    · {format_metric(rate or None)} step/s · 批次剩餘估算 {eta}</div>
-  <div>DataLoader 等待 {format_metric(state.get('data_wait_ms'))} ms/batch</div>
+    · {format_metric(rate or None)} step/s · 預估訓練剩餘 {eta}</div>
+  <div>DataLoader · {state.get('workers', '—')} workers
+    · 等待 {format_metric(state.get('data_wait_ms'))} ms/batch</div>
   <div>Y-PSNR {format_metric(state.get('psnr_y'))}
     · 最佳 {format_metric(state.get('best_psnr_y'))}
     · 最近 checkpoint step {state.get('checkpoint_step', '—')}</div>
+  {self.validation_html()}
+  {self.batch_html()}
   <pre style="white-space:pre-wrap;margin:6px 0 0">{escape(self.progress)}</pre>
   {self.staging_html()}
+  {self.shard_list_html()}
 </div>"""
 
 
