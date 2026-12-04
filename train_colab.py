@@ -1,8 +1,8 @@
 """Train LDRCN on extracted Vimeo or existing RRN LMDB shards."""
 
 import argparse
-from contextlib import nullcontext
 import json
+from math import ceil
 from pathlib import Path
 import random
 import time
@@ -10,6 +10,8 @@ import time
 import torch
 from torch.nn import functional as F
 from torch.utils.data import DataLoader
+from tqdm import tqdm
+import yaml
 
 from ldrcn import build_network
 from ldrcn.data import VideoDataset
@@ -18,7 +20,7 @@ from ldrcn.shard_cache import ShardCache
 
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", type=Path, default=Path("options/train_ldrcn_x2.json"))
+    parser.add_argument("-opt", "--config", type=Path, default=Path("options/train_ldrcn_x2.yml"))
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--data", type=Path, help="Extracted Vimeo-90K Septuplet")
     source.add_argument("--shards-root", type=Path, help="RRN shard folder with manifest.json")
@@ -28,6 +30,7 @@ def options():
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--workers", type=int)
+    parser.add_argument("--notebook-progress", action="store_true")
     parser.add_argument("--max-steps", type=int, help="Stop after this many batches in this launch")
     parser.add_argument("--max-samples", type=int, help="Smoke test cap per training partition")
     parser.add_argument("--max-partitions", type=int, help="Smoke test cap on training partitions")
@@ -37,6 +40,17 @@ def options():
         if value is not None and value <= 0:
             parser.error(f"{key} must be positive")
     return args
+
+
+class NotebookProgress:
+    """Give the Colab parent process one record per tqdm refresh."""
+
+    def write(self, message):
+        if message.strip():
+            print("PROGRESS\t" + message.strip(), flush=True)
+
+    def flush(self):
+        pass
 
 
 def save_checkpoint(path, payload):
@@ -66,49 +80,59 @@ def make_scaler(enabled):
 
 
 def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, device,
-                    seed, skip, on_batch):
+                    seed, skip, on_batch, description, progress_file):
     order = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(seed)).tolist()
     remaining = order[skip * batch_size:]
     loader = DataLoader(dataset, sampler=remaining, batch_size=batch_size,
                         num_workers=workers, pin_memory=device.type == "cuda")
     model.train()
-    for batch, (lr, hr) in enumerate(loader, start=skip + 1):
-        lr = lr.to(device, non_blocking=True)
-        hr = hr.to(device, non_blocking=True)
-        optimizer.zero_grad(set_to_none=True)
-        with torch.autocast(device_type=device.type, enabled=scaler.is_enabled()):
-            sr, _ = model.forward_sequence(lr)
-            loss = F.mse_loss(sr.float(), hr)
-        scaler.scale(loss).backward()
-        scaler.step(optimizer)
-        scaler.update()
-        if on_batch(batch, loss.detach()):
-            return True
+    with tqdm(total=ceil(len(dataset) / batch_size), initial=skip, desc=description,
+              unit="batch", mininterval=1, ascii=True, file=progress_file) as progress:
+        for batch, (lr, hr) in enumerate(loader, start=skip + 1):
+            lr = lr.to(device, non_blocking=True)
+            hr = hr.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, enabled=scaler.is_enabled()):
+                sr, _ = model.forward_sequence(lr)
+                loss = F.mse_loss(sr.float(), hr)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            stop, status = on_batch(batch, loss.detach())
+            if status:
+                progress.set_postfix(status, refresh=False)
+            progress.update()
+            if stop:
+                return True
     return False
 
 
 @torch.no_grad()
-def validate(model, dataset, device, crop):
+def validate(model, dataset, device, crop, progress_file):
     model.eval()
     total = 0.0
     count = 0
-    for lr, hr in DataLoader(dataset, batch_size=1):
-        if 2 * crop >= min(hr.shape[-2:]):
-            raise ValueError("PSNR crop_border leaves no pixels")
-        state = None
-        for frame, target in zip(lr.to(device).unbind(1), hr.to(device).unbind(1)):
-            sr, state = model(frame, state)
-            error = sr.float().clamp(0, 1) - target
-            if crop:
-                error = error[..., crop:-crop, crop:-crop]
-            total += (-10 * error.square().mean().clamp_min(1e-12).log10()).item()
-            count += 1
+    with tqdm(DataLoader(dataset, batch_size=1), desc="Validation", unit="clip",
+              mininterval=1, ascii=True, file=progress_file) as progress:
+        for lr, hr in progress:
+            if 2 * crop >= min(hr.shape[-2:]):
+                raise ValueError("PSNR crop_border leaves no pixels")
+            state = None
+            for frame, target in zip(lr.to(device).unbind(1), hr.to(device).unbind(1)):
+                sr, state = model(frame, state)
+                error = sr.float().clamp(0, 1) - target
+                if crop:
+                    error = error[..., crop:-crop, crop:-crop]
+                total += (-10 * error.square().mean().clamp_min(1e-12).log10()).item()
+                count += 1
+            progress.set_postfix(psnr_y=f"{total / count:.2f}", refresh=False)
     return total / count
 
 
 def main():
     args = options()
-    opt = json.loads(args.config.read_text(encoding="utf-8"))
+    opt = yaml.safe_load(args.config.read_text(encoding="utf-8"))
+    progress_file = NotebookProgress() if args.notebook_progress else None
     train_opt = opt["train"]
     data_opt = opt["datasets"]["train"]
     val_opt = opt["val"]
@@ -173,7 +197,7 @@ def main():
         scaler.load_state_dict(checkpoint["scaler"])
         epoch, shard, batch, step = checkpoint["cursor"]
         best = checkpoint["best_psnr"]
-    (output / "options.json").write_text(json.dumps(signature, indent=2), encoding="utf-8")
+    (output / "options.yml").write_text(yaml.safe_dump(signature, sort_keys=False), encoding="utf-8")
 
     def save(name="last.pt"):
         save_checkpoint(output / name, dict(
@@ -192,15 +216,19 @@ def main():
         batch = completed_batch
         step += 1
         stop = args.max_steps is not None and step - launched_step >= args.max_steps
-        if step % opt["logger"]["print_freq"] == 0 or stop:
+        status = None
+        if step == launched_step + 1 or step % opt["logger"]["print_freq"] == 0 or stop:
             now = time.monotonic()
             rate = (step - last_log_step) / max(now - last_log_time, 1e-6)
+            loss_value = loss.item()
+            lr = optimizer.param_groups[0]["lr"]
             log(metrics, event="train", epoch=epoch, shard=shard, batch=batch, step=step,
-                loss=loss.item(), lr=optimizer.param_groups[0]["lr"], steps_per_second=rate)
+                loss=loss_value, lr=lr, steps_per_second=rate)
             last_log_step, last_log_time = step, now
+            status = dict(loss=f"{loss_value:.5g}", lr=f"{lr:.4g}", step=step)
         if stop or step % opt["logger"]["save_checkpoint_freq"] == 0:
             save()
-        return stop
+        return stop, status
 
     with ShardCache(args.cache_dir) as cache:
         while epoch <= train_opt["epochs"]:
@@ -221,7 +249,9 @@ def main():
                 try:
                     stop = train_partition(model, optimizer, scaler, dataset,
                                            batch_size=data_opt["batch_size_per_gpu"], workers=workers,
-                                           device=device, seed=partition_seed, skip=batch, on_batch=on_batch)
+                                           device=device, seed=partition_seed, skip=batch, on_batch=on_batch,
+                                           description=f"Epoch {epoch}/{train_opt['epochs']} shard {shard + 1}/{len(order)}",
+                                           progress_file=progress_file)
                 finally:
                     dataset.close()
                 if stop:
@@ -236,7 +266,7 @@ def main():
                 dataset = VideoDataset(staged, kind=kind, split="test", scale=scale,
                                        limit=val_opt["max_samples"])
                 try:
-                    psnr = validate(model, dataset, device, val_opt["crop_border"])
+                    psnr = validate(model, dataset, device, val_opt["crop_border"], progress_file)
                 finally:
                     dataset.close()
                 improved = best is None or psnr > best
