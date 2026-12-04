@@ -98,6 +98,7 @@ class TrainingDashboard:
   <progress aria-label="總訓練進度" value="{percent}" max="100" style="width:100%"></progress>
   <div>Loss {format_metric(state.get('loss'))} · LR {format_metric(state.get('lr'))}
     · {format_metric(rate or None)} step/s · 批次剩餘估算 {eta}</div>
+  <div>DataLoader 等待 {format_metric(state.get('data_wait_ms'))} ms/batch</div>
   <div>Y-PSNR {format_metric(state.get('psnr_y'))}
     · 最佳 {format_metric(state.get('best_psnr_y'))}
     · 最近 checkpoint step {state.get('checkpoint_step', '—')}</div>

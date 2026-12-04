@@ -88,7 +88,9 @@ def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, d
     model.train()
     with tqdm(total=ceil(len(dataset) / batch_size), initial=skip, desc=description,
               unit="batch", mininterval=1, ascii=True, file=progress_file) as progress:
+        fetch_started = time.perf_counter()
         for batch, (lr, hr) in enumerate(loader, start=skip + 1):
+            data_wait = time.perf_counter() - fetch_started
             lr = lr.to(device, non_blocking=True)
             hr = hr.to(device, non_blocking=True)
             optimizer.zero_grad(set_to_none=True)
@@ -98,12 +100,13 @@ def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, d
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
-            stop, status = on_batch(batch, loss.detach())
+            stop, status = on_batch(batch, loss.detach(), data_wait)
             if status:
                 progress.set_postfix(status, refresh=False)
             progress.update()
             if stop:
                 return True
+            fetch_started = time.perf_counter()
     return False
 
 
@@ -222,26 +225,31 @@ def main():
     launched_step = step
     last_log_step = step
     last_log_time = time.monotonic()
+    interval_data_wait = 0.0
     log(metrics, event="start", epoch=epoch, shard=shard, batch=batch, step=step,
         epochs=train_opt["epochs"], shards=len(partitions), total_steps=total_steps,
         train_cache_names=[source.name for source in partitions] if args.cache_dir else [],
         device=str(device), amp=args.amp, best_psnr_y=best)
 
-    def on_batch(completed_batch, loss):
-        nonlocal batch, step, last_log_step, last_log_time
+    def on_batch(completed_batch, loss, data_wait):
+        nonlocal batch, step, last_log_step, last_log_time, interval_data_wait
         batch = completed_batch
         step += 1
+        interval_data_wait += data_wait
         stop = args.max_steps is not None and step - launched_step >= args.max_steps
         status = None
         if step == launched_step + 1 or step % opt["logger"]["print_freq"] == 0 or stop:
             now = time.monotonic()
             rate = (step - last_log_step) / max(now - last_log_time, 1e-6)
+            data_wait_ms = 1000 * interval_data_wait / (step - last_log_step)
             loss_value = loss.item()
             lr = optimizer.param_groups[0]["lr"]
             log(metrics, event="train", epoch=epoch, shard=shard, batch=batch, step=step,
-                loss=loss_value, lr=lr, steps_per_second=rate)
+                loss=loss_value, lr=lr, steps_per_second=rate, data_wait_ms=data_wait_ms)
             last_log_step, last_log_time = step, now
-            status = dict(loss=f"{loss_value:.5g}", lr=f"{lr:.4g}", step=step)
+            interval_data_wait = 0.0
+            status = dict(loss=f"{loss_value:.5g}", lr=f"{lr:.4g}", step=step,
+                          data_wait_ms=f"{data_wait_ms:.0f}")
         if stop or step % opt["logger"]["save_checkpoint_freq"] == 0:
             save()
         return stop, status

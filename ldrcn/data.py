@@ -1,5 +1,6 @@
 """Vimeo septuplets and frame folders for LDRCN's Y-channel BI experiments."""
 
+from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
 import random
@@ -11,10 +12,9 @@ from torch.nn import functional as F
 from torch.utils.data import Dataset
 
 
-def read_y(source):
+def rgb_to_y(image):
     """BT.601 limited-range Y, represented as float in units of 1/255."""
-    with Image.open(source) as image:
-        rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
+    rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
     return (16 + rgb @ np.array([65.481, 128.553, 24.966], np.float32) / 255) / 255
 
 
@@ -68,12 +68,12 @@ class VideoDataset(Dataset):
     def __len__(self):
         return len(self.samples)
 
-    def _frames(self, sample):
+    def _frame_sources(self, sample):
         if self.kind == "folders":
-            return [read_y(path) for path in sample]
+            return sample
         keys = [f"sequences/{sample}/im{i}.png" for i in range(1, 8)]
         if self.kind == "vimeo":
-            return [read_y(self.root / key) for key in keys]
+            return [self.root / key for key in keys]
         if self.env is None:
             import lmdb
             self.env = self._open_lmdb(lmdb)
@@ -83,29 +83,32 @@ class VideoDataset(Dataset):
                 data = txn.get(key.encode())
                 if data is None:
                     raise KeyError(f"{self.root}: {key}")
-                frames.append(read_y(BytesIO(data)))
+                frames.append(BytesIO(data))
         return frames
 
     def __getitem__(self, index):
-        frames = self._frames(self.samples[index])
-        height, width = frames[0].shape
-        if any(frame.shape != (height, width) for frame in frames):
-            raise ValueError("All frames in a clip must have the same resolution")
+        with ExitStack() as files:
+            frames = [files.enter_context(Image.open(source))
+                      for source in self._frame_sources(self.samples[index])]
+            width, height = frames[0].size
+            if any(frame.size != (width, height) for frame in frames):
+                raise ValueError("All frames in a clip must have the same resolution")
+            if self.crop:
+                if min(height, width) < self.crop:
+                    raise ValueError(f"HR crop {self.crop} exceeds frame size {(height, width)}")
+                rng = random.Random(self.seed + index)
+                top = rng.randrange(height - self.crop + 1)
+                left = rng.randrange(width - self.crop + 1)
+                box = (left, top, left + self.crop, top + self.crop)
+            else:
+                box = (0, 0, width - width % self.scale, height - height % self.scale)
+            # Decode PNG as usual, but only convert the pixels used by the model to float Y.
+            clip = np.stack([rgb_to_y(frame.crop(box)) for frame in frames])
         if self.crop:
-            if min(height, width) < self.crop:
-                raise ValueError(f"HR crop {self.crop} exceeds frame size {(height, width)}")
-            rng = random.Random(self.seed + index)
-            top = rng.randrange(height - self.crop + 1)
-            left = rng.randrange(width - self.crop + 1)
-            clip = np.stack([f[top:top+self.crop, left:left+self.crop] for f in frames])
             # Apply one of the eight rotation/flip transforms to the whole clip.
             clip = np.rot90(clip, rng.randrange(4), axes=(-2, -1))
             if rng.randrange(2):
                 clip = clip[..., ::-1]
-        else:
-            height -= height % self.scale
-            width -= width % self.scale
-            clip = np.stack([f[:height, :width] for f in frames])
         hr = torch.from_numpy(np.ascontiguousarray(clip)).unsqueeze(1)
         lr = F.interpolate(hr, scale_factor=1 / self.scale, mode="bicubic",
                            align_corners=False, antialias=True).clamp_(0, 1)
