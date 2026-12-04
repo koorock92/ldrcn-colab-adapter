@@ -2,7 +2,7 @@
 
 獨立的 PyTorch 訓練專案。模型快照來自本機 LDRCN_lab，資料介面相容於 RRN 的 Vimeo-90K LMDB 分片。JSON 沿用 BasicSR 的 network_g、datasets、train、val 與 logger 區段。
 
-1. 將專案放到 Drive，開啟 [Colab 訓練筆記本](notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段。
+1. 開啟 [Colab 訓練筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段。筆記本從公開 repo 取得程式碼，預設使用 RRN 的 Drive 分片路徑。
 2. 設定 PROJECT、DATA、OUTPUT。解壓後的 Vimeo 目錄用 folder 模式，有 RRN manifest.json 的目錄用 shards 模式。後者將目前要處理的分片複製到 /content。
 3. 先執行短測，確認訓練、checkpoint 恢復與驗證，再執行正式訓練格。
 4. 中斷後重跑正式訓練格，即可從 Drive 的 last.pt 恢復 epoch、shard、batch、模型、Adam、scheduler 與 AMP scaler。
