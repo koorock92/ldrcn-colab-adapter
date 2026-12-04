@@ -1,11 +1,8 @@
 """Vimeo septuplets and frame folders for LDRCN's Y-channel BI experiments."""
 
-from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 import random
-import shutil
-from tempfile import TemporaryDirectory
 
 import numpy as np
 from PIL import Image
@@ -113,16 +110,3 @@ class VideoDataset(Dataset):
         lr = F.interpolate(hr, scale_factor=1 / self.scale, mode="bicubic",
                            align_corners=False, antialias=True).clamp_(0, 1)
         return lr, hr
-
-
-@contextmanager
-def stage_shard(source, cache_dir):
-    """Copy only one LMDB shard into a private local scratch directory."""
-    if cache_dir is None:
-        yield source
-        return
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(prefix="ldrcn-", dir=cache_dir) as folder:
-        target = Path(folder) / "data.mdb"
-        shutil.copyfile(source / "data.mdb", target)
-        yield target.parent

@@ -12,7 +12,8 @@ from torch.nn import functional as F
 from torch.utils.data import DataLoader
 
 from ldrcn import build_network
-from ldrcn.data import VideoDataset, stage_shard
+from ldrcn.data import VideoDataset
+from ldrcn.shard_cache import ShardCache
 
 
 def options():
@@ -21,7 +22,7 @@ def options():
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--data", type=Path, help="Extracted Vimeo-90K Septuplet")
     source.add_argument("--shards-root", type=Path, help="RRN shard folder with manifest.json")
-    parser.add_argument("--cache-dir", type=Path, help="Local disk for staging LMDB shards")
+    parser.add_argument("--cache-dir", type=Path, help="Retain and prefetch LMDB shards on local disk")
     parser.add_argument("--output", type=Path, help="Persistent experiment directory")
     parser.add_argument("--resume", type=Path, help="Trusted checkpoint such as last.pt")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
@@ -201,14 +202,19 @@ def main():
             save()
         return stop
 
-    while epoch <= train_opt["epochs"]:
-        order = list(range(len(partitions)))
-        random.Random(seed + epoch).shuffle(order)
-        while shard < len(order):
-            index = order[shard]
-            log(metrics, event="partition", epoch=epoch, shard=shard, source=str(partitions[index]))
-            partition_seed = seed + epoch * 1000003 + index * 10000019
-            with stage_shard(partitions[index], args.cache_dir) as staged:
+    with ShardCache(args.cache_dir) as cache:
+        while epoch <= train_opt["epochs"]:
+            order = list(range(len(partitions)))
+            random.Random(seed + epoch).shuffle(order)
+            while shard < len(order):
+                index = order[shard]
+                log(metrics, event="partition", epoch=epoch, shard=shard, source=str(partitions[index]))
+                partition_seed = seed + epoch * 1000003 + index * 10000019
+                staged = cache.get(partitions[index])
+                if shard + 1 < len(order):
+                    cache.prefetch(partitions[order[shard + 1]])
+                elif epoch % val_opt["epoch_freq"] == 0:
+                    cache.prefetch(val_source)
                 dataset = VideoDataset(staged, kind=kind, split="train", scale=scale,
                                        crop=data_opt["gt_size"], seed=partition_seed,
                                        limit=args.max_samples)
@@ -218,30 +224,30 @@ def main():
                                            device=device, seed=partition_seed, skip=batch, on_batch=on_batch)
                 finally:
                     dataset.close()
-            if stop:
-                return
-            shard += 1
-            batch = 0
-            save()
+                if stop:
+                    return
+                shard += 1
+                batch = 0
+                save()
 
-        improved = False
-        if epoch % val_opt["epoch_freq"] == 0:
-            with stage_shard(val_source, args.cache_dir) as staged:
+            improved = False
+            if epoch % val_opt["epoch_freq"] == 0:
+                staged = cache.get(val_source)
                 dataset = VideoDataset(staged, kind=kind, split="test", scale=scale,
                                        limit=val_opt["max_samples"])
                 try:
                     psnr = validate(model, dataset, device, val_opt["crop_border"])
                 finally:
                     dataset.close()
-            improved = best is None or psnr > best
+                improved = best is None or psnr > best
+                if improved:
+                    best = psnr
+                log(metrics, event="validation", epoch=epoch, step=step, psnr_y=psnr, best_psnr_y=best)
+            scheduler.step()
+            epoch, shard, batch = epoch + 1, 0, 0
             if improved:
-                best = psnr
-            log(metrics, event="validation", epoch=epoch, step=step, psnr_y=psnr, best_psnr_y=best)
-        scheduler.step()
-        epoch, shard, batch = epoch + 1, 0, 0
-        if improved:
-            save("best.pt")
-        save()
+                save("best.pt")
+            save()
     log(metrics, event="done", step=step, best_psnr_y=best)
 
 

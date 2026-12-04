@@ -1,0 +1,70 @@
+"""Copy the next LMDB shard in the background and keep completed copies."""
+
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Event
+from time import perf_counter
+
+
+class ShardCache:
+    def __init__(self, directory):
+        self.directory = directory
+        self.pending = {}
+        self.cancel = Event()
+        self.worker = ThreadPoolExecutor(max_workers=1) if directory is not None else None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.cancel.set()
+        if self.worker is not None:
+            self.worker.shutdown(wait=True, cancel_futures=True)
+
+    def prefetch(self, source):
+        if self.worker is not None and source not in self.pending:
+            self.pending[source] = self.worker.submit(self._stage, source)
+
+    def get(self, source):
+        if self.worker is None:
+            return source
+        self.prefetch(source)
+        return self.pending.pop(source).result()
+
+    def _stage(self, source):
+        data = source / "data.mdb"
+        original = data.stat()
+        fingerprint = f"{data.resolve()}:{original.st_size}:{original.st_mtime_ns}"
+        key = sha256(fingerprint.encode()).hexdigest()[:24]
+        folder = self.directory / f"{source.name}-{key}"
+        final = folder / "data.mdb"
+        if final.is_file() and final.stat().st_size == original.st_size:
+            print(f"CACHE HIT {source.name}", flush=True)
+            return folder
+
+        folder.mkdir(parents=True, exist_ok=True)
+        started = perf_counter()
+        print(f"STAGING {source.name} ({original.st_size / 1e9:.2f} GB)", flush=True)
+        with NamedTemporaryFile(dir=folder, prefix="partial-", delete=False) as temporary:
+            partial = Path(temporary.name)
+        try:
+            with data.open("rb") as reader, partial.open("wb") as writer:
+                while not self.cancel.is_set():
+                    chunk = reader.read(8 * 1024**2)
+                    if not chunk:
+                        break
+                    writer.write(chunk)
+            current = data.stat()
+            if self.cancel.is_set():
+                return None
+            if (partial.stat().st_size != original.st_size
+                    or current.st_size != original.st_size
+                    or current.st_mtime_ns != original.st_mtime_ns):
+                raise OSError(f"Shard changed or was only partially copied: {source}")
+            partial.replace(final)
+        finally:
+            partial.unlink(missing_ok=True)
+        print(f"STAGED {source.name} in {perf_counter() - started:.1f}s", flush=True)
+        return folder

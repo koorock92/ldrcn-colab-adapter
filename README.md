@@ -3,11 +3,13 @@
 獨立的 PyTorch 訓練專案。模型快照來自本機 LDRCN_lab，資料介面相容於 RRN 的 Vimeo-90K LMDB 分片。JSON 沿用 BasicSR 的 network_g、datasets、train、val 與 logger 區段。
 
 1. 開啟 [Colab 訓練筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段。筆記本從公開 repo 取得程式碼，預設使用 RRN 的 Drive 分片路徑。
-2. 設定 PROJECT、DATA、OUTPUT。解壓後的 Vimeo 目錄用 folder 模式，有 RRN manifest.json 的目錄用 shards 模式。後者將目前要處理的分片複製到 /content。
-3. 先執行短測，確認訓練、checkpoint 恢復與驗證，再執行正式訓練格。短測直接從 Drive 讀取少量樣本，正式訓練會將分片暫存到 Colab 本機磁碟。兩種模式都會逐行顯示訓練日誌。
+2. 設定 PROJECT、DATA、OUTPUT。解壓後的 Vimeo 目錄用 folder 模式，有 Vimeo LMDB manifest.json 的目錄用 shards 模式。第一個分片到位就開始訓練，背景預抓下一個分片。
+3. 先執行短測，確認訓練、checkpoint 恢復與驗證，再執行正式訓練格。短測直接從 Drive 讀少量樣本。正式訓練會保留已複製的分片，在後續 epoch 或同一台 Colab VM 續跑時重用。日誌會顯示 STAGING、STAGED 或 CACHE HIT。
 4. 中斷後重跑正式訓練格，即可從 Drive 的 last.pt 恢復 epoch、shard、batch、模型、Adam、scheduler 與 AMP scaler。
 
 使用 Colab 既有的 PyTorch、NumPy 與 Pillow。LMDB 模式另外需要 lmdb，筆記本提供選用安裝格。資料已解壓時可讓 DATA 直接指向 Colab 本機磁碟。
+
+正式分片快取需要足以容納全部訓練和驗證分片的本機磁碟。Colab 換 VM 後，分片會逐步重新搬入新 VM，Drive 上的 checkpoint 可繼續使用。
 
     python train_colab.py --data /content/vimeo_septuplet --output /path/to/run
     python train_colab.py --shards-root /path/to/rrn-shards --cache-dir /content/ldrcn-cache --output /path/to/run
