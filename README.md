@@ -4,7 +4,7 @@
 
 1. 開啟 [Colab 訓練筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段。筆記本從公開 repo 取得程式碼，預設使用 RRN 的 Drive 分片路徑。
 2. 設定 PROJECT、DATA、OUTPUT。解壓後的 Vimeo 目錄用 folder 模式，有 RRN manifest.json 的目錄用 shards 模式。後者將目前要處理的分片複製到 /content。
-3. 先執行短測，確認訓練、checkpoint 恢復與驗證，再執行正式訓練格。
+3. 先執行短測，確認訓練、checkpoint 恢復與驗證，再執行正式訓練格。短測直接從 Drive 讀取少量樣本，正式訓練會將分片暫存到 Colab 本機磁碟。兩種模式都會逐行顯示訓練日誌。
 4. 中斷後重跑正式訓練格，即可從 Drive 的 last.pt 恢復 epoch、shard、batch、模型、Adam、scheduler 與 AMP scaler。
 
 使用 Colab 既有的 PyTorch、NumPy 與 Pillow。LMDB 模式另外需要 lmdb，筆記本提供選用安裝格。資料已解壓時可讓 DATA 直接指向 Colab 本機磁碟。
