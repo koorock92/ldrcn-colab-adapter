@@ -134,6 +134,10 @@ def main():
     opt = yaml.safe_load(args.config.read_text(encoding="utf-8"))
     progress_file = NotebookProgress() if args.notebook_progress else None
     train_opt = opt["train"]
+    yaml_amp = train_opt.pop("amp", False)
+    if type(yaml_amp) is not bool:
+        raise ValueError("train.amp must be true or false")
+    args.amp = args.amp or yaml_amp
     data_opt = opt["datasets"]["train"]
     val_opt = opt["val"]
     scale = opt["network_g"]["scale"]
@@ -166,15 +170,23 @@ def main():
         if manifest.get("format") != "vimeo90k-lmdb-shards-v1":
             raise ValueError("Unsupported RRN shard manifest format")
         partitions = [partition(args.shards_root, item) for item in manifest["train_shards"]]
+        partition_sizes = [item["samples"] for item in manifest["train_shards"]]
         val_source = partition(args.shards_root, manifest["validation_shard"])
         kind = "lmdb"
     else:
         partitions, val_source, kind = [args.data], args.data, "vimeo"
+        partition_sizes = [len(VideoDataset(args.data, kind=kind, split="train", scale=scale))]
     partitions = partitions[:args.max_partitions]
     if not partitions:
         raise ValueError("No training partitions")
     if args.cache_dir and args.data:
         raise ValueError("--cache-dir is for LMDB shards; use --data on a local extracted folder")
+    partition_sizes = partition_sizes[:args.max_partitions]
+    if args.max_samples is not None:
+        partition_sizes = [min(size, args.max_samples) for size in partition_sizes]
+    total_steps = train_opt["epochs"] * sum(
+        ceil(size / data_opt["batch_size_per_gpu"]) for size in partition_sizes
+    )
 
     output = args.output or Path("experiments") / opt["name"]
     output.mkdir(parents=True, exist_ok=True)
@@ -205,11 +217,14 @@ def main():
             scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
             cursor=(epoch, shard, batch, step), best_psnr=best,
         ))
+        log(metrics, event="checkpoint", step=step, name=name)
 
     launched_step = step
     last_log_step = step
     last_log_time = time.monotonic()
-    log(metrics, event="start", epoch=epoch, shard=shard, step=step, device=str(device), amp=args.amp)
+    log(metrics, event="start", epoch=epoch, shard=shard, batch=batch, step=step,
+        epochs=train_opt["epochs"], shards=len(partitions), total_steps=total_steps,
+        device=str(device), amp=args.amp, best_psnr_y=best)
 
     def on_batch(completed_batch, loss):
         nonlocal batch, step, last_log_step, last_log_time
@@ -262,6 +277,7 @@ def main():
 
             improved = False
             if epoch % val_opt["epoch_freq"] == 0:
+                log(metrics, event="validating", epoch=epoch, step=step)
                 staged = cache.get(val_source)
                 dataset = VideoDataset(staged, kind=kind, split="test", scale=scale,
                                        limit=val_opt["max_samples"])

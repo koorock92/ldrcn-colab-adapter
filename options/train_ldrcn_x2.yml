@@ -19,6 +19,7 @@ datasets:
 
 train:
   epochs: 120
+  amp: false
   optim_g:
     lr: 0.0016
     betas: [0.9, 0.999]
