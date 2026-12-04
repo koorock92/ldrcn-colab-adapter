@@ -10,6 +10,7 @@ from PIL import Image
 import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
+from .y32 import decode_clip
 
 
 def rgb_to_y(image):
@@ -29,7 +30,7 @@ class VideoDataset(Dataset):
         if not isinstance(crop, int) or crop < 0 or crop % scale:
             raise ValueError("gt_size must be a nonnegative multiple of scale")
         list_name = f"sep_{split}list.txt"
-        if kind == "lmdb":
+        if kind in ("lmdb", "y32"):
             try:
                 import lmdb
             except ImportError as exc:
@@ -87,29 +88,46 @@ class VideoDataset(Dataset):
         return frames
 
     def __getitem__(self, index):
-        with ExitStack() as files:
-            frames = [files.enter_context(Image.open(source))
-                      for source in self._frame_sources(self.samples[index])]
-            width, height = frames[0].size
-            if any(frame.size != (width, height) for frame in frames):
-                raise ValueError("All frames in a clip must have the same resolution")
-            if self.crop:
-                if min(height, width) < self.crop:
-                    raise ValueError(f"HR crop {self.crop} exceeds frame size {(height, width)}")
-                rng = random.Random(self.seed + index)
-                top = rng.randrange(height - self.crop + 1)
-                left = rng.randrange(width - self.crop + 1)
-                box = (left, top, left + self.crop, top + self.crop)
-            else:
-                box = (0, 0, width - width % self.scale, height - height % self.scale)
-            # Decode PNG as usual, but only convert the pixels used by the model to float Y.
-            clip = np.stack([rgb_to_y(frame.crop(box)) for frame in frames])
+        rng = random.Random(self.seed + index)
+        if self.kind == "y32":
+            if self.env is None:
+                import lmdb
+                self.env = self._open_lmdb(lmdb)
+            with self.env.begin() as txn:
+                record = txn.get(self.samples[index].encode())
+            if record is None:
+                raise KeyError(self.samples[index])
+            frames = decode_clip(record)
+            _, height, width = frames.shape
+            left, top, right, bottom = self._crop_box(width, height, rng)
+            clip = frames[:, top:bottom, left:right]
+        else:
+            with ExitStack() as files:
+                frames = [files.enter_context(Image.open(source))
+                          for source in self._frame_sources(self.samples[index])]
+                width, height = frames[0].size
+                if any(frame.size != (width, height) for frame in frames):
+                    raise ValueError("All frames in a clip must have the same resolution")
+                box = self._crop_box(width, height, rng)
+                clip = np.stack([rgb_to_y(frame.crop(box)) for frame in frames])
         if self.crop:
             # Apply one of the eight rotation/flip transforms to the whole clip.
             clip = np.rot90(clip, rng.randrange(4), axes=(-2, -1))
             if rng.randrange(2):
                 clip = clip[..., ::-1]
-        hr = torch.from_numpy(np.ascontiguousarray(clip)).unsqueeze(1)
+        clip = np.ascontiguousarray(clip)
+        if not clip.flags.writeable:
+            clip = clip.copy()
+        hr = torch.from_numpy(clip).unsqueeze(1)
         lr = F.interpolate(hr, scale_factor=1 / self.scale, mode="bicubic",
                            align_corners=False, antialias=True).clamp_(0, 1)
         return lr, hr
+
+    def _crop_box(self, width, height, rng):
+        if not self.crop:
+            return 0, 0, width - width % self.scale, height - height % self.scale
+        if min(height, width) < self.crop:
+            raise ValueError(f"HR crop {self.crop} exceeds frame size {(height, width)}")
+        top = rng.randrange(height - self.crop + 1)
+        left = rng.randrange(width - self.crop + 1)
+        return left, top, left + self.crop, top + self.crop

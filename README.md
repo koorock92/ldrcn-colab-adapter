@@ -11,6 +11,12 @@
 
 正式分片快取需要足以容納全部訓練和驗證分片的本機磁碟。Colab 換 VM 後，分片會逐步重新搬入新 VM，Drive 上的 checkpoint 可繼續使用。
 
+## 正式 Y-only 分片
+
+用 `convert_vimeo_y32.py` 從原本的 LMDB 分片建立獨立的 Y32 資料集。轉檔需要 PyTorch、Pillow、NumPy、lmdb 與 lz4。參數 `--source` 指定原始分片目錄，`--output` 指定完整的 Y-only 輸出，`--scratch` 指定足以暫放單片資料的本機磁碟。`--original-training-root` 指定原 checkpoint 使用的原始 Colab 分片路徑，以保留續訓所需的資料身份。
+
+完成後整個上傳 `--output` 目錄，包含所有 LMDB 子目錄、`manifest.json` 和 `processing.txt`。在 Colab 第 3 格維持 `data_mode: shards`，將 `colab.data` 指到新資料夾，`cache_dir` 指到 Y32 的本機快取；同一個實驗可用 `resume: auto` 從原 checkpoint 續跑。程式會比對來源清單和 checkpoint 設定。轉換程式重跑時會跳過已完成的分片。
+
 續跑時可在 YAML 調整 `datasets.train.num_worker_per_gpu` 和 `prefetch_factor`。這兩項控制資料讀取並行度，樣本與增強仍使用相同的索引和 seed。面板會顯示實際 DataLoader 等待時間、各分片快取與本輪完成狀態，以及下次驗證的 epoch。
 
     python train_colab.py --data /content/vimeo_septuplet --output /path/to/run

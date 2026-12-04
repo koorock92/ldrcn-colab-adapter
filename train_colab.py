@@ -16,6 +16,7 @@ import yaml
 from ldrcn import build_network
 from ldrcn.data import VideoDataset
 from ldrcn.shard_cache import ShardCache
+from ldrcn.y32 import FORMAT as Y32_FORMAT
 
 
 def options():
@@ -186,12 +187,12 @@ def main():
 
     if args.shards_root:
         manifest = json.loads((args.shards_root / "manifest.json").read_text(encoding="utf-8"))
-        if manifest.get("format") != "vimeo90k-lmdb-shards-v1":
+        if manifest.get("format") not in ("vimeo90k-lmdb-shards-v1", Y32_FORMAT):
             raise ValueError("Unsupported RRN shard manifest format")
         partitions = [partition(args.shards_root, item) for item in manifest["train_shards"]]
         partition_sizes = [item["samples"] for item in manifest["train_shards"]]
         val_source = partition(args.shards_root, manifest["validation_shard"])
-        kind = "lmdb"
+        kind = "y32" if manifest["format"] == Y32_FORMAT else "lmdb"
     else:
         partitions, val_source, kind = [args.data], args.data, "vimeo"
         partition_sizes = [len(VideoDataset(args.data, kind=kind, split="train", scale=scale))]
@@ -212,8 +213,21 @@ def main():
     metrics = output / "metrics.jsonl"
     if not args.resume and (output / "last.pt").exists():
         raise FileExistsError(f"{output} already has a run. Use --resume or a new output directory.")
-    signature = dict(options=opt, kind=kind, partitions=[str(p.resolve()) for p in partitions],
-                     manifest=manifest if kind == "lmdb" else None,
+    if kind == "y32":
+        original_root = Path(manifest["original_training_root"])
+        original_manifest = manifest["source_manifest"]
+        if ([item["source"] for item in manifest["train_shards"]] != original_manifest["train_shards"]
+                or manifest["validation_shard"]["source"] != original_manifest["validation_shard"]
+                or [(item["name"], item["samples"]) for item in manifest["train_shards"]]
+                != [(item["name"], item["samples"]) for item in original_manifest["train_shards"]]
+                or manifest["validation_shard"]["name"] != original_manifest["validation_shard"]["name"]):
+            raise ValueError("Y32 manifest has mismatched original shard identities")
+        signature_paths = [str((original_root / p.name).resolve()) for p in partitions]
+    else:
+        original_manifest = manifest if kind == "lmdb" else None
+        signature_paths = [str(p.resolve()) for p in partitions]
+    signature = dict(options=opt, kind="lmdb" if kind == "y32" else kind, partitions=signature_paths,
+                     manifest=original_manifest,
                      max_samples=args.max_samples, amp=args.amp)
     epoch, shard, batch, step = 1, 0, 0, 0
     best = None
@@ -232,7 +246,8 @@ def main():
         scaler.load_state_dict(checkpoint["scaler"])
         epoch, shard, batch, step = checkpoint["cursor"]
         best = checkpoint["best_psnr"]
-    resolved = {**signature, "loader": dict(num_worker_per_gpu=workers, prefetch_factor=prefetch_factor)}
+    resolved = {**signature, "reader": kind, "active_shard_root": str(args.shards_root or args.data),
+                "loader": dict(num_worker_per_gpu=workers, prefetch_factor=prefetch_factor)}
     (output / "options.yml").write_text(yaml.safe_dump(resolved, sort_keys=False), encoding="utf-8")
 
     def save(name="last.pt"):
