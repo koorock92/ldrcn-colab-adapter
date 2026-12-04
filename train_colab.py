@@ -1,0 +1,249 @@
+"""Train LDRCN on extracted Vimeo or existing RRN LMDB shards."""
+
+import argparse
+from contextlib import nullcontext
+import json
+from pathlib import Path
+import random
+import time
+
+import torch
+from torch.nn import functional as F
+from torch.utils.data import DataLoader
+
+from ldrcn import build_network
+from ldrcn.data import VideoDataset, stage_shard
+
+
+def options():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("options/train_ldrcn_x2.json"))
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--data", type=Path, help="Extracted Vimeo-90K Septuplet")
+    source.add_argument("--shards-root", type=Path, help="RRN shard folder with manifest.json")
+    parser.add_argument("--cache-dir", type=Path, help="Local disk for staging LMDB shards")
+    parser.add_argument("--output", type=Path, help="Persistent experiment directory")
+    parser.add_argument("--resume", type=Path, help="Trusted checkpoint such as last.pt")
+    parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
+    parser.add_argument("--amp", action="store_true")
+    parser.add_argument("--workers", type=int)
+    parser.add_argument("--max-steps", type=int, help="Stop after this many batches in this launch")
+    parser.add_argument("--max-samples", type=int, help="Smoke test cap per training partition")
+    parser.add_argument("--max-partitions", type=int, help="Smoke test cap on training partitions")
+    args = parser.parse_args()
+    for key in ("max_steps", "max_samples", "max_partitions"):
+        value = getattr(args, key)
+        if value is not None and value <= 0:
+            parser.error(f"{key} must be positive")
+    return args
+
+
+def save_checkpoint(path, payload):
+    temporary = path.with_suffix(".pt.tmp")
+    torch.save(payload, temporary)
+    temporary.replace(path)
+
+
+def log(path, **values):
+    message = json.dumps(values, allow_nan=False)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(message + "\n")
+    print(message, flush=True)
+
+
+def partition(root, item):
+    name = item["name"]
+    if Path(name).name != name or name in (".", ".."):
+        raise ValueError(f"Invalid shard name: {name}")
+    return root / name
+
+
+def make_scaler(enabled):
+    if hasattr(torch, "amp") and hasattr(torch.amp, "GradScaler"):
+        return torch.amp.GradScaler("cuda", enabled=enabled)
+    return torch.cuda.amp.GradScaler(enabled=enabled)
+
+
+def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, device,
+                    seed, skip, on_batch):
+    order = torch.randperm(len(dataset), generator=torch.Generator().manual_seed(seed)).tolist()
+    remaining = order[skip * batch_size:]
+    loader = DataLoader(dataset, sampler=remaining, batch_size=batch_size,
+                        num_workers=workers, pin_memory=device.type == "cuda")
+    model.train()
+    for batch, (lr, hr) in enumerate(loader, start=skip + 1):
+        lr = lr.to(device, non_blocking=True)
+        hr = hr.to(device, non_blocking=True)
+        optimizer.zero_grad(set_to_none=True)
+        with torch.autocast(device_type=device.type, enabled=scaler.is_enabled()):
+            sr, _ = model.forward_sequence(lr)
+            loss = F.mse_loss(sr.float(), hr)
+        scaler.scale(loss).backward()
+        scaler.step(optimizer)
+        scaler.update()
+        if on_batch(batch, loss.detach()):
+            return True
+    return False
+
+
+@torch.no_grad()
+def validate(model, dataset, device, crop):
+    model.eval()
+    total = 0.0
+    count = 0
+    for lr, hr in DataLoader(dataset, batch_size=1):
+        if 2 * crop >= min(hr.shape[-2:]):
+            raise ValueError("PSNR crop_border leaves no pixels")
+        state = None
+        for frame, target in zip(lr.to(device).unbind(1), hr.to(device).unbind(1)):
+            sr, state = model(frame, state)
+            error = sr.float().clamp(0, 1) - target
+            if crop:
+                error = error[..., crop:-crop, crop:-crop]
+            total += (-10 * error.square().mean().clamp_min(1e-12).log10()).item()
+            count += 1
+    return total / count
+
+
+def main():
+    args = options()
+    opt = json.loads(args.config.read_text(encoding="utf-8"))
+    train_opt = opt["train"]
+    data_opt = opt["datasets"]["train"]
+    val_opt = opt["val"]
+    scale = opt["network_g"]["scale"]
+    seed = opt["manual_seed"]
+    workers = data_opt["num_worker_per_gpu"] if args.workers is None else args.workers
+    torch.manual_seed(seed)
+    device = torch.device(("cuda" if torch.cuda.is_available() else "cpu")
+                          if args.device == "auto" else args.device)
+    if device.type == "cpu":
+        torch.set_num_threads(min(torch.get_num_threads(), 4))
+    if args.amp and device.type != "cuda":
+        raise ValueError("--amp requires CUDA")
+    model = build_network(opt["network_g"]).to(device)
+    if model.input_channels != 1:
+        raise ValueError("This trainer expects a one-channel Y model")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = train_opt["cudnn_benchmark"]
+        if train_opt["channels_last"]:
+            model.to(memory_format=torch.channels_last)
+    optimizer = torch.optim.Adam(model.parameters(), **train_opt["optim_g"])
+    # Config uses one-based epoch labels. MultiStepLR counts completed epochs.
+    scheduler = torch.optim.lr_scheduler.MultiStepLR(
+        optimizer, milestones=[epoch - 1 for epoch in train_opt["milestones"]],
+        gamma=train_opt["gamma"],
+    )
+    scaler = make_scaler(args.amp)
+
+    if args.shards_root:
+        manifest = json.loads((args.shards_root / "manifest.json").read_text(encoding="utf-8"))
+        if manifest.get("format") != "vimeo90k-lmdb-shards-v1":
+            raise ValueError("Unsupported RRN shard manifest format")
+        partitions = [partition(args.shards_root, item) for item in manifest["train_shards"]]
+        val_source = partition(args.shards_root, manifest["validation_shard"])
+        kind = "lmdb"
+    else:
+        partitions, val_source, kind = [args.data], args.data, "vimeo"
+    partitions = partitions[:args.max_partitions]
+    if not partitions:
+        raise ValueError("No training partitions")
+    if args.cache_dir and args.data:
+        raise ValueError("--cache-dir is for LMDB shards; use --data on a local extracted folder")
+
+    output = args.output or Path("experiments") / opt["name"]
+    output.mkdir(parents=True, exist_ok=True)
+    metrics = output / "metrics.jsonl"
+    if not args.resume and (output / "last.pt").exists():
+        raise FileExistsError(f"{output} already has a run. Use --resume or a new output directory.")
+    signature = dict(options=opt, kind=kind, partitions=[str(p.resolve()) for p in partitions],
+                     manifest=manifest if kind == "lmdb" else None,
+                     max_samples=args.max_samples, amp=args.amp)
+    epoch, shard, batch, step = 1, 0, 0, 0
+    best = None
+    if args.resume:
+        # Only load a checkpoint you created or trust.
+        checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
+        if checkpoint["signature"] != signature:
+            raise ValueError("Resume requires the same resolved experiment settings and data source")
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scheduler.load_state_dict(checkpoint["scheduler"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        epoch, shard, batch, step = checkpoint["cursor"]
+        best = checkpoint["best_psnr"]
+    (output / "options.json").write_text(json.dumps(signature, indent=2), encoding="utf-8")
+
+    def save(name="last.pt"):
+        save_checkpoint(output / name, dict(
+            signature=signature, model=model.state_dict(), optimizer=optimizer.state_dict(),
+            scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
+            cursor=(epoch, shard, batch, step), best_psnr=best,
+        ))
+
+    launched_step = step
+    last_log_step = step
+    last_log_time = time.monotonic()
+    log(metrics, event="start", epoch=epoch, shard=shard, step=step, device=str(device), amp=args.amp)
+
+    def on_batch(completed_batch, loss):
+        nonlocal batch, step, last_log_step, last_log_time
+        batch = completed_batch
+        step += 1
+        stop = args.max_steps is not None and step - launched_step >= args.max_steps
+        if step % opt["logger"]["print_freq"] == 0 or stop:
+            now = time.monotonic()
+            rate = (step - last_log_step) / max(now - last_log_time, 1e-6)
+            log(metrics, event="train", epoch=epoch, shard=shard, batch=batch, step=step,
+                loss=loss.item(), lr=optimizer.param_groups[0]["lr"], steps_per_second=rate)
+            last_log_step, last_log_time = step, now
+        if stop or step % opt["logger"]["save_checkpoint_freq"] == 0:
+            save()
+        return stop
+
+    while epoch <= train_opt["epochs"]:
+        order = list(range(len(partitions)))
+        random.Random(seed + epoch).shuffle(order)
+        while shard < len(order):
+            index = order[shard]
+            log(metrics, event="partition", epoch=epoch, shard=shard, source=str(partitions[index]))
+            partition_seed = seed + epoch * 1000003 + index * 10000019
+            with stage_shard(partitions[index], args.cache_dir) as staged:
+                dataset = VideoDataset(staged, kind=kind, split="train", scale=scale,
+                                       crop=data_opt["gt_size"], seed=partition_seed,
+                                       limit=args.max_samples)
+                try:
+                    stop = train_partition(model, optimizer, scaler, dataset,
+                                           batch_size=data_opt["batch_size_per_gpu"], workers=workers,
+                                           device=device, seed=partition_seed, skip=batch, on_batch=on_batch)
+                finally:
+                    dataset.close()
+            if stop:
+                return
+            shard += 1
+            batch = 0
+            save()
+
+        improved = False
+        if epoch % val_opt["epoch_freq"] == 0:
+            with stage_shard(val_source, args.cache_dir) as staged:
+                dataset = VideoDataset(staged, kind=kind, split="test", scale=scale,
+                                       limit=val_opt["max_samples"])
+                try:
+                    psnr = validate(model, dataset, device, val_opt["crop_border"])
+                finally:
+                    dataset.close()
+            improved = best is None or psnr > best
+            if improved:
+                best = psnr
+            log(metrics, event="validation", epoch=epoch, step=step, psnr_y=psnr, best_psnr_y=best)
+        scheduler.step()
+        epoch, shard, batch = epoch + 1, 0, 0
+        if improved:
+            save("best.pt")
+        save()
+    log(metrics, event="done", step=step, best_psnr_y=best)
+
+
+if __name__ == "__main__":
+    main()

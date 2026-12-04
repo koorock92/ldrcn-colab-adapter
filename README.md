@@ -1,0 +1,19 @@
+# LDRCN Colab adapter
+
+獨立的 PyTorch 訓練專案。模型快照來自本機 LDRCN_lab，資料介面相容於 RRN 的 Vimeo-90K LMDB 分片。JSON 沿用 BasicSR 的 network_g、datasets、train、val 與 logger 區段。
+
+1. 將專案放到 Drive，開啟 [Colab 訓練筆記本](notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段。
+2. 設定 PROJECT、DATA、OUTPUT。解壓後的 Vimeo 目錄用 folder 模式，有 RRN manifest.json 的目錄用 shards 模式。後者將目前要處理的分片複製到 /content。
+3. 先執行短測，確認訓練、checkpoint 恢復與驗證，再執行正式訓練格。
+4. 中斷後重跑正式訓練格，即可從 Drive 的 last.pt 恢復 epoch、shard、batch、模型、Adam、scheduler 與 AMP scaler。
+
+使用 Colab 既有的 PyTorch、NumPy 與 Pillow。LMDB 模式另外需要 lmdb，筆記本提供選用安裝格。資料已解壓時可讓 DATA 直接指向 Colab 本機磁碟。
+
+    python train_colab.py --data /content/vimeo_septuplet --output /path/to/run
+    python train_colab.py --shards-root /path/to/rrn-shards --cache-dir /content/ldrcn-cache --output /path/to/run
+
+同一個輸出目錄一次使用一個程序。複製設定檔並改 name 或 --output 可開新實驗。訓練會保存已解析設定、last.pt、依驗證 PSNR 選出的 best.pt 與 metrics.jsonl。可用 --amp 開新實驗，固定尺寸預設開啟 cuDNN benchmark，channels_last 透過設定切換。
+
+預設 ×2、7 幀、Y-only、MSE/Adam、batch 16、120 epochs、初始 LR 0.0016。採 HR crop 128、全零首幀 HS 與完整 clip 梯度。資料用 BT.601 limited-range 浮點 Y、同一 clip 共用裁切和翻轉／旋轉、PyTorch antialiased bicubic。學習率於第 100、110、120 個 epoch 開始時減半。這些細節是對論文未明設定的實作選擇。
+
+每個 epoch 用 Vimeo 驗證分割的前 32 段追蹤 PSNR，逐幀計算、首幀計分、裁邊 2 像素、輸出 clamp 到 [0,1]。這是訓練監控指標，論文表格需另外使用 Vid4、SPMCS30、UDM10 及對齊的評估流程。

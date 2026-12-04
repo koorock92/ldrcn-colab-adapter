@@ -1,0 +1,27 @@
+{
+  "name": "ldrcn_x2_y_bi",
+  "manual_seed": 0,
+  "network_g": {
+    "type": "LDRCN",
+    "scale": 2,
+    "input_channels": 1,
+    "hidden_channels": 1,
+    "feature_channels": 16,
+    "fusion_channels": [16, 8],
+    "bias": false,
+    "activation": "relu"
+  },
+  "datasets": {
+    "train": {"gt_size": 128, "batch_size_per_gpu": 16, "num_worker_per_gpu": 2}
+  },
+  "train": {
+    "epochs": 120,
+    "optim_g": {"lr": 0.0016, "betas": [0.9, 0.999], "eps": 1e-8},
+    "milestones": [100, 110, 120],
+    "gamma": 0.5,
+    "channels_last": false,
+    "cudnn_benchmark": true
+  },
+  "val": {"epoch_freq": 1, "max_samples": 32, "crop_border": 2},
+  "logger": {"print_freq": 20, "save_checkpoint_freq": 200}
+}

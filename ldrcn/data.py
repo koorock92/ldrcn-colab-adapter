@@ -1,0 +1,128 @@
+"""Vimeo septuplets and frame folders for LDRCN's Y-channel BI experiments."""
+
+from contextlib import contextmanager
+from io import BytesIO
+from pathlib import Path
+import random
+import shutil
+from tempfile import TemporaryDirectory
+
+import numpy as np
+from PIL import Image
+import torch
+from torch.nn import functional as F
+from torch.utils.data import Dataset
+
+
+def read_y(source):
+    """BT.601 limited-range Y, represented as float in units of 1/255."""
+    with Image.open(source) as image:
+        rgb = np.asarray(image.convert("RGB"), dtype=np.float32)
+    return (16 + rgb @ np.array([65.481, 128.553, 24.966], np.float32) / 255) / 255
+
+
+class VideoDataset(Dataset):
+    def __init__(self, root, *, kind, split, scale, crop=0, seed=0, limit=None):
+        self.root = Path(root)
+        self.kind = kind
+        self.scale = scale
+        self.crop = crop
+        self.seed = seed
+        self.env = None
+        if not isinstance(crop, int) or crop < 0 or crop % scale:
+            raise ValueError("gt_size must be a nonnegative multiple of scale")
+        list_name = f"sep_{split}list.txt"
+        if kind == "lmdb":
+            try:
+                import lmdb
+            except ImportError as exc:
+                raise RuntimeError("The LMDB mode needs the optional lmdb package.") from exc
+            with self._open_lmdb(lmdb) as env, env.begin() as txn:
+                listing = txn.get(f"__lists__/{list_name}".encode())
+            if listing is None:
+                raise ValueError(f"Missing {list_name} in {root}")
+            samples = listing.decode("utf-8-sig").splitlines()
+        elif kind == "vimeo":
+            if (self.root / "vimeo_septuplet").is_dir():
+                self.root /= "vimeo_septuplet"
+            samples = (self.root / list_name).read_text(encoding="utf-8-sig").splitlines()
+        elif kind == "folders":
+            image_exts = {".png", ".jpg", ".jpeg", ".bmp"}
+            samples = []
+            for directory in sorted(self.root.iterdir()):
+                if directory.is_dir():
+                    frames = sorted(p for p in directory.iterdir() if p.suffix.lower() in image_exts)
+                    if frames:
+                        samples.append(frames)
+        else:
+            raise ValueError(f"Unsupported dataset type: {kind}")
+        self.samples = [sample for sample in samples if sample][:limit]
+        if not self.samples:
+            raise ValueError(f"No clips found in {root}")
+
+    def _open_lmdb(self, lmdb):
+        return lmdb.open(str(self.root), readonly=True, lock=False, readahead=False)
+
+    def close(self):
+        if self.env is not None:
+            self.env.close()
+            self.env = None
+
+    def __len__(self):
+        return len(self.samples)
+
+    def _frames(self, sample):
+        if self.kind == "folders":
+            return [read_y(path) for path in sample]
+        keys = [f"sequences/{sample}/im{i}.png" for i in range(1, 8)]
+        if self.kind == "vimeo":
+            return [read_y(self.root / key) for key in keys]
+        if self.env is None:
+            import lmdb
+            self.env = self._open_lmdb(lmdb)
+        with self.env.begin() as txn:
+            frames = []
+            for key in keys:
+                data = txn.get(key.encode())
+                if data is None:
+                    raise KeyError(f"{self.root}: {key}")
+                frames.append(read_y(BytesIO(data)))
+        return frames
+
+    def __getitem__(self, index):
+        frames = self._frames(self.samples[index])
+        height, width = frames[0].shape
+        if any(frame.shape != (height, width) for frame in frames):
+            raise ValueError("All frames in a clip must have the same resolution")
+        if self.crop:
+            if min(height, width) < self.crop:
+                raise ValueError(f"HR crop {self.crop} exceeds frame size {(height, width)}")
+            rng = random.Random(self.seed + index)
+            top = rng.randrange(height - self.crop + 1)
+            left = rng.randrange(width - self.crop + 1)
+            clip = np.stack([f[top:top+self.crop, left:left+self.crop] for f in frames])
+            # Apply one of the eight rotation/flip transforms to the whole clip.
+            clip = np.rot90(clip, rng.randrange(4), axes=(-2, -1))
+            if rng.randrange(2):
+                clip = clip[..., ::-1]
+        else:
+            height -= height % self.scale
+            width -= width % self.scale
+            clip = np.stack([f[:height, :width] for f in frames])
+        hr = torch.from_numpy(np.ascontiguousarray(clip)).unsqueeze(1)
+        lr = F.interpolate(hr, scale_factor=1 / self.scale, mode="bicubic",
+                           align_corners=False, antialias=True).clamp_(0, 1)
+        return lr, hr
+
+
+@contextmanager
+def stage_shard(source, cache_dir):
+    """Copy only one LMDB shard into a private local scratch directory."""
+    if cache_dir is None:
+        yield source
+        return
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix="ldrcn-", dir=cache_dir) as folder:
+        target = Path(folder) / "data.mdb"
+        shutil.copyfile(source / "data.mdb", target)
+        yield target.parent
