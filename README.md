@@ -1,10 +1,10 @@
 # LDRCN Colab adapter
 
-獨立的 PyTorch 訓練專案。模型快照來自本機 LDRCN_lab，資料介面相容於 RRN 的 Vimeo-90K LMDB 分片。實驗由 [YAML 設定](options/train_ldrcn_x2.yml) 管理，沿用 BasicSR 的 network_g、datasets、train、val 與 logger 區段。
+獨立的 PyTorch 訓練專案。模型快照來自本機 LDRCN_lab，資料介面相容於 RRN 的 Vimeo-90K LMDB 分片。實驗由 [×2 YAML](options/train_ldrcn_x2.yml) 和 [×4 YAML](options/train_ldrcn_x4.yml) 管理，沿用 BasicSR 的 network_g、datasets、train、val 與 logger 區段。
 
-1. 開啟 [Colab 訓練筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Colab_Training.ipynb)，選 GPU 執行階段並掛載 Drive。
+1. 開啟 [×4 Colab 訓練筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_x4_Colab_Training.ipynb)，選 GPU 執行階段並掛載 Drive。原 [×2 筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Colab_Training.ipynb) 仍可用於原實驗。
 2. 準備環境。這格會同步公開 repo，缺少套件時才安裝。
-3. 直接編輯 YAML 格。設定 data_mode、data、cache_dir、runs_root、name、resume 和訓練參數。輸出位於 runs_root/name。resume 可填 auto、none 或 checkpoint 路徑。修改訓練設定時用新 name，既有 checkpoint 會比對設定。
+3. 第三格預設用 Y-only 分片開新的 ×4 BI 實驗，採 CPU BI、AMP 與 HR 128（LR 32）。如要比較 LR 64，將 `gt_size` 設為 256 並另取實驗名。輸出位於 `runs_root/name`。第一次用 `resume: none`，同設定的後續續跑可用 `auto` 或指定 checkpoint。
 4. 啟動正式訓練。面板顯示進度、loss、LR、每輪耗時及估算、參數量、Y-PSNR、Y-SSIM 與存檔步數。分片面板顯示搬運進度及快取命中。同一台 VM 續跑會重用已搬好的分片。
 
 使用 Colab 既有的 PyTorch、NumPy 與 Pillow。環境格只在缺少 PyYAML、tqdm 或 lmdb 時安裝。資料已解壓時可用 folder 模式，讓 data 指向 Colab 本機磁碟。
@@ -24,6 +24,6 @@
 
 同一個輸出目錄一次使用一個程序。複製設定檔並改 name 或 --output 可開新實驗，也可用 -opt 指定 YAML。訓練會保存 options.yml、last.pt、依驗證 PSNR 選出的 best.pt 與 metrics.jsonl。可用 --amp 開新實驗，固定尺寸預設開啟 cuDNN benchmark，channels_last 透過設定切換。
 
-預設 ×2、7 幀、Y-only、MSE/Adam、batch 16、120 epochs、初始 LR 0.0016。採 HR crop 128、全零首幀 HS 與完整 clip 梯度。資料用 BT.601 limited-range 浮點 Y、同一 clip 共用裁切和翻轉／旋轉、PyTorch antialiased bicubic。學習率於第 100、110、120 個 epoch 開始時減半。這些細節是對論文未明設定的實作選擇。
+×2 和 ×4 設定都使用 7 幀、Y-only、MSE/Adam、batch 16、120 epochs、初始 LR 0.0016。預設採 HR crop 128、全零首幀 HS 與完整 clip 梯度。資料用 BT.601 limited-range 浮點 Y、同一 clip 共用裁切和翻轉／旋轉、PyTorch antialiased bicubic。學習率於第 100、110、120 個 epoch 開始時減半。×4 為延伸實驗。
 
 每個 epoch 預設用 Vimeo 驗證分割的前 32 段追蹤 Y-PSNR 與 Y-SSIM，逐幀計算、首幀計分、裁邊 2 像素、輸出 clamp 到 [0,1]。每輪實測耗時寫入 `metrics.jsonl`，含訓練、分片等待及該輪驗證，續跑時排除停機時間。模型參數量也寫入 `options.yml`。論文表格需另外使用 Vid4、SPMCS30、UDM10 及對齊的評估流程。訓練用 BI 可透過 `datasets.train.bi_device` 選擇 `cpu` 或 `cuda`。
