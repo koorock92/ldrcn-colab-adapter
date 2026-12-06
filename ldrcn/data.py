@@ -10,7 +10,7 @@ from PIL import Image
 import torch
 from torch.nn import functional as F
 from torch.utils.data import Dataset
-from .y32 import decode_clip
+from .y32 import clip_size, decode_clip
 
 
 def rgb_to_y(image):
@@ -19,13 +19,20 @@ def rgb_to_y(image):
     return (16 + rgb @ np.array([65.481, 128.553, 24.966], np.float32) / 255) / 255
 
 
+def bicubic_downsample(frames, scale):
+    return F.interpolate(frames, scale_factor=1 / scale, mode="bicubic",
+                         align_corners=False, antialias=True).clamp_(0, 1)
+
+
 class VideoDataset(Dataset):
-    def __init__(self, root, *, kind, split, scale, crop=0, seed=0, limit=None):
+    def __init__(self, root, *, kind, split, scale, crop=0, seed=0, limit=None,
+                 hr_only=False):
         self.root = Path(root)
         self.kind = kind
         self.scale = scale
         self.crop = crop
         self.seed = seed
+        self.hr_only = hr_only
         self.env = None
         if not isinstance(crop, int) or crop < 0 or crop % scale:
             raise ValueError("gt_size must be a nonnegative multiple of scale")
@@ -93,14 +100,13 @@ class VideoDataset(Dataset):
             if self.env is None:
                 import lmdb
                 self.env = self._open_lmdb(lmdb)
-            with self.env.begin() as txn:
-                record = txn.get(self.samples[index].encode())
-            if record is None:
-                raise KeyError(self.samples[index])
-            frames = decode_clip(record)
-            _, height, width = frames.shape
-            left, top, right, bottom = self._crop_box(width, height, rng)
-            clip = frames[:, top:bottom, left:right]
+            sample = self.samples[index]
+            with self.env.begin(buffers=True) as txn:
+                record = txn.get(sample.encode())
+                if record is None:
+                    raise KeyError(sample)
+                width, height = clip_size(record)
+                clip = decode_clip(record, box=self._crop_box(width, height, rng))
         else:
             with ExitStack() as files:
                 frames = [files.enter_context(Image.open(source))
@@ -119,9 +125,9 @@ class VideoDataset(Dataset):
         if not clip.flags.writeable:
             clip = clip.copy()
         hr = torch.from_numpy(clip).unsqueeze(1)
-        lr = F.interpolate(hr, scale_factor=1 / self.scale, mode="bicubic",
-                           align_corners=False, antialias=True).clamp_(0, 1)
-        return lr, hr
+        if self.hr_only:
+            return hr
+        return bicubic_downsample(hr, self.scale), hr
 
     def _crop_box(self, width, height, rng):
         if not self.crop:

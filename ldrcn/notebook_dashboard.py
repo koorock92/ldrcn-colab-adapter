@@ -10,6 +10,12 @@ def format_metric(value, digits=4):
     return f"{value:.{digits}g}" if value is not None else "—"
 
 
+def format_duration(seconds):
+    hours, rest = divmod(round(seconds), 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours} 小時 {minutes:02d} 分 {seconds:02d} 秒" if hours else f"{minutes} 分 {seconds:02d} 秒"
+
+
 class TrainingDashboard:
     def __init__(self, name):
         self.name = name
@@ -47,6 +53,8 @@ class TrainingDashboard:
         if kind == "epoch_order":
             self.state["epoch"] = event["epoch"]
             self.state["order"] = event["order"]
+            self.state["epoch_elapsed_seconds"] = event.get("epoch_elapsed_seconds")
+            self.state["epoch_timing_complete"] = event.get("epoch_timing_complete", True)
             self.trained_shards = set(event["order"][:event["completed"]])
             self.active_shard = self.shard_batches = None
             return True
@@ -67,6 +75,9 @@ class TrainingDashboard:
             self.status = "已啟動"
             if event["step"]:
                 self.state["checkpoint_step"] = event["step"]
+            validation = event.get("last_validation")
+            if validation:
+                self.state["last_val_epoch"] = validation["epoch"]
         elif kind == "partition":
             self.status = Path(event["source"]).name
             self.active_shard = self.status
@@ -74,7 +85,7 @@ class TrainingDashboard:
             self.shard_batches = None
             self.progress = ""
         elif kind == "validating":
-            self.status = "驗證 Y-PSNR"
+            self.status = "驗證 Y-PSNR / Y-SSIM"
             self.active_shard = self.shard_batches = None
             self.progress = ""
         elif kind == "validation":
@@ -95,6 +106,23 @@ class TrainingDashboard:
         clips = state.get("val_max_samples")
         limit = f" · 最多 {clips} 段" if clips is not None else ""
         return f"<div>驗證 · 每 {freq} 輪結束後{limit} · {next_label}</div>"
+
+    def epoch_timing_html(self):
+        state = self.state
+        labels = []
+        elapsed = state.get("epoch_elapsed_seconds")
+        if elapsed is not None:
+            partial = "（自新版開始計時）" if not state.get("epoch_timing_complete", True) else ""
+            labels.append(f"本輪已用 {format_duration(elapsed)}{partial}")
+        latest = state.get("last_epoch")
+        if latest:
+            partial = "（部分）" if not latest["complete"] else ""
+            labels.append(f"第 {latest['epoch']} 輪耗時 {format_duration(latest['seconds'])}{partial}")
+        rate = state.get("steps_per_second")
+        batches = state.get("steps_per_epoch")
+        if rate and batches:
+            labels.append(f"按當前批次速度約 {format_duration(batches / rate)}/輪")
+        return f"<div>{' · '.join(labels)}</div>" if labels else ""
 
     def shard_list_html(self):
         state = self.state
@@ -168,6 +196,10 @@ class TrainingDashboard:
         eta = f"{hours:.1f} 小時" if hours is not None else "—"
         precision = "AMP" if state.get("amp") else "FP32"
         shard = state["shard"] + 1 if "shard" in state else "—"
+        counts = state.get("model_parameters")
+        parameters_html = (f"<div>模型參數 {counts['total']:,} · 可訓練 {counts['trainable']:,}</div>"
+                           if counts else "")
+        validation = state.get("last_validation", state)
         return f"""
 <div style="font:14px ui-monospace,monospace;line-height:1.7;padding:14px;border:1px solid #94a3b8;border-radius:8px">
   <strong>LDRCN · {escape(self.name)} · {precision} · {escape(self.status)}</strong>
@@ -179,8 +211,11 @@ class TrainingDashboard:
     · {format_metric(rate or None)} step/s · 預估訓練剩餘 {eta}</div>
   <div>DataLoader · {state.get('workers', '—')} workers
     · 等待 {format_metric(state.get('data_wait_ms'))} ms/batch</div>
-  <div>Y-PSNR {format_metric(state.get('psnr_y'))}
+  {self.epoch_timing_html()}
+  {parameters_html}
+  <div>Y-PSNR {format_metric(validation.get('psnr_y'))}
     · 最佳 {format_metric(state.get('best_psnr_y'))}
+    · Y-SSIM {format_metric(validation.get('ssim_y'), 5)}
     · 最近 checkpoint step {state.get('checkpoint_step', '—')}</div>
   {self.validation_html()}
   {self.batch_html()}

@@ -14,7 +14,7 @@ from tqdm import tqdm
 import yaml
 
 from ldrcn import build_network
-from ldrcn.data import VideoDataset
+from ldrcn.data import VideoDataset, bicubic_downsample
 from ldrcn.shard_cache import ShardCache
 from ldrcn.y32 import FORMAT as Y32_FORMAT
 
@@ -96,10 +96,13 @@ def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, p
     with tqdm(total=total_batches, initial=skip, desc=description,
               unit="batch", mininterval=1, ascii=True, disable=progress_file is not None) as progress:
         fetch_started = time.perf_counter()
-        for batch, (lr, hr) in enumerate(loader, start=skip + 1):
+        for batch, payload in enumerate(loader, start=skip + 1):
             data_wait = time.perf_counter() - fetch_started
-            lr = lr.to(device, non_blocking=True)
-            hr = hr.to(device, non_blocking=True)
+            if dataset.hr_only:
+                hr = payload.to(device, non_blocking=True)
+                lr = bicubic_downsample(hr.flatten(0, 1), dataset.scale).unflatten(0, hr.shape[:2])
+            else:
+                lr, hr = (tensor.to(device, non_blocking=True) for tensor in payload)
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type=device.type, enabled=scaler.is_enabled()):
                 sr, _ = model.forward_sequence(lr)
@@ -121,26 +124,52 @@ def train_partition(model, optimizer, scaler, dataset, *, batch_size, workers, p
     return False
 
 
+def ssim_per_frame(prediction, target):
+    """Y-channel SSIM with valid Gaussian windows and a [0, 1] data range."""
+    radius = min(5, (min(prediction.shape[-2:]) - 1) // 2)
+    axis = torch.arange(-radius, radius + 1, device=prediction.device, dtype=prediction.dtype)
+    weights = (-axis.square() / (2 * 1.5**2)).exp()
+    weights = weights / weights.sum()
+    window = torch.outer(weights, weights)[None, None]
+    statistics = torch.cat((prediction, target, prediction.square(),
+                            target.square(), prediction * target), dim=0)
+    mean_x, mean_y, second_x, second_y, joint = F.conv2d(statistics, window).chunk(5)
+    mean_x_sq, mean_y_sq, mean_xy = mean_x.square(), mean_y.square(), mean_x * mean_y
+    variance_x = (second_x - mean_x_sq).clamp_min(0)
+    variance_y = (second_y - mean_y_sq).clamp_min(0)
+    covariance = joint - mean_xy
+    c1, c2 = 0.01**2, 0.03**2
+    score = ((2 * mean_xy + c1) * (2 * covariance + c2)
+             / ((mean_x_sq + mean_y_sq + c1) * (variance_x + variance_y + c2)))
+    return score.mean(dim=(1, 2, 3))
+
+
 @torch.no_grad()
 def validate(model, dataset, device, crop, progress_file):
     model.eval()
-    total = 0.0
+    psnr_total = ssim_total = 0.0
     count = 0
     with tqdm(DataLoader(dataset, batch_size=1), desc="Validation", unit="clip",
               mininterval=1, ascii=True, file=progress_file) as progress:
         for lr, hr in progress:
             if 2 * crop >= min(hr.shape[-2:]):
-                raise ValueError("PSNR crop_border leaves no pixels")
-            state = None
-            for frame, target in zip(lr.to(device).unbind(1), hr.to(device).unbind(1)):
-                sr, state = model(frame, state)
-                error = sr.float().clamp(0, 1) - target
-                if crop:
-                    error = error[..., crop:-crop, crop:-crop]
-                total += (-10 * error.square().mean().clamp_min(1e-12).log10()).item()
-                count += 1
-            progress.set_postfix(psnr_y=f"{total / count:.2f}", refresh=False)
-    return total / count
+                raise ValueError("Validation crop_border leaves no pixels")
+            sr, _ = model.forward_sequence(lr.to(device))
+            prediction = sr.float().clamp(0, 1).flatten(0, 1)
+            target = hr.to(device).flatten(0, 1)
+            if crop:
+                prediction = prediction[..., crop:-crop, crop:-crop]
+                target = target[..., crop:-crop, crop:-crop]
+            mse = (prediction - target).square().mean(dim=(1, 2, 3))
+            psnr = -10 * mse.clamp_min(1e-12).log10()
+            ssim = ssim_per_frame(prediction, target)
+            psnr_sum, ssim_sum = torch.stack((psnr.double().sum(), ssim.double().sum())).tolist()
+            psnr_total += psnr_sum
+            ssim_total += ssim_sum
+            count += len(psnr)
+            progress.set_postfix(psnr_y=f"{psnr_total / count:.2f}",
+                                 ssim_y=f"{ssim_total / count:.4f}", refresh=False)
+    return psnr_total / count, ssim_total / count
 
 
 def main():
@@ -153,6 +182,12 @@ def main():
         raise ValueError("train.amp must be true or false")
     args.amp = args.amp or yaml_amp
     data_opt = opt["datasets"]["train"]
+    bi_device = data_opt.get("bi_device", "cpu")
+    if bi_device not in ("cpu", "cuda"):
+        raise ValueError("datasets.train.bi_device must be cpu or cuda")
+    if bi_device == "cpu":
+        # Older checkpoints did not include the default CPU reader setting.
+        data_opt.pop("bi_device", None)
     val_opt = opt["val"]
     scale = opt["network_g"]["scale"]
     seed = opt["manual_seed"]
@@ -170,6 +205,8 @@ def main():
         torch.set_num_threads(min(torch.get_num_threads(), 4))
     if args.amp and device.type != "cuda":
         raise ValueError("--amp requires CUDA")
+    if bi_device == "cuda" and device.type != "cuda":
+        raise ValueError("datasets.train.bi_device: cuda requires CUDA training")
     model = build_network(opt["network_g"]).to(device)
     if model.input_channels != 1:
         raise ValueError("This trainer expects a one-channel Y model")
@@ -204,9 +241,10 @@ def main():
     partition_sizes = partition_sizes[:args.max_partitions]
     if args.max_samples is not None:
         partition_sizes = [min(size, args.max_samples) for size in partition_sizes]
-    total_steps = train_opt["epochs"] * sum(
+    steps_per_epoch = sum(
         ceil(size / data_opt["batch_size_per_gpu"]) for size in partition_sizes
     )
+    total_steps = train_opt["epochs"] * steps_per_epoch
 
     output = args.output or Path("experiments") / opt["name"]
     output.mkdir(parents=True, exist_ok=True)
@@ -231,6 +269,10 @@ def main():
                      max_samples=args.max_samples, amp=args.amp)
     epoch, shard, batch, step = 1, 0, 0, 0
     best = None
+    validation = {}
+    last_epoch = {}
+    epoch_saved_seconds = 0.0
+    epoch_timing_complete = True
     if args.resume:
         # Only load a checkpoint you created or trust.
         checkpoint = torch.load(args.resume, map_location="cpu", weights_only=True)
@@ -246,15 +288,32 @@ def main():
         scaler.load_state_dict(checkpoint["scaler"])
         epoch, shard, batch, step = checkpoint["cursor"]
         best = checkpoint["best_psnr"]
+        validation = checkpoint.get("last_validation", {})
+        last_epoch = checkpoint.get("last_epoch", {})
+        epoch_saved_seconds = checkpoint.get("epoch_elapsed_seconds", 0.0)
+        epoch_timing_complete = checkpoint.get("epoch_timing_complete", not (shard or batch))
+    model_counts = dict(
+        total=sum(value.numel() for value in model.parameters()),
+        trainable=sum(value.numel() for value in model.parameters() if value.requires_grad),
+    )
     resolved = {**signature, "reader": kind, "active_shard_root": str(args.shards_root or args.data),
-                "loader": dict(num_worker_per_gpu=workers, prefetch_factor=prefetch_factor)}
+                "model_parameters": model_counts,
+                "loader": dict(num_worker_per_gpu=workers, prefetch_factor=prefetch_factor,
+                               bi_device=bi_device)}
     (output / "options.yml").write_text(yaml.safe_dump(resolved, sort_keys=False), encoding="utf-8")
+
+    epoch_started = time.monotonic()
+
+    def epoch_elapsed():
+        return epoch_saved_seconds + time.monotonic() - epoch_started
 
     def save(name="last.pt"):
         save_checkpoint(output / name, dict(
             signature=signature, model=model.state_dict(), optimizer=optimizer.state_dict(),
             scheduler=scheduler.state_dict(), scaler=scaler.state_dict(),
             cursor=(epoch, shard, batch, step), best_psnr=best,
+            last_validation=validation, last_epoch=last_epoch,
+            epoch_elapsed_seconds=epoch_elapsed(), epoch_timing_complete=epoch_timing_complete,
         ))
         log(metrics, event="checkpoint", step=step, name=name)
 
@@ -264,6 +323,8 @@ def main():
     interval_data_wait = 0.0
     log(metrics, event="start", epoch=epoch, shard=shard, batch=batch, step=step,
         epochs=train_opt["epochs"], shards=len(partitions), total_steps=total_steps,
+        steps_per_epoch=steps_per_epoch, model_parameters=model_counts,
+        last_validation=validation, last_epoch=last_epoch,
         train_names=[source.name for source in partitions],
         train_cache_names=[source.name for source in partitions] if args.cache_dir else [],
         validation_name=val_source.name if args.cache_dir else None,
@@ -285,7 +346,8 @@ def main():
             loss_value = loss.item()
             lr = optimizer.param_groups[0]["lr"]
             log(metrics, event="train", epoch=epoch, shard=shard, batch=batch, step=step,
-                loss=loss_value, lr=lr, steps_per_second=rate, data_wait_ms=data_wait_ms)
+                loss=loss_value, lr=lr, steps_per_second=rate, data_wait_ms=data_wait_ms,
+                epoch_elapsed_seconds=epoch_elapsed())
             last_log_step, last_log_time = step, now
             interval_data_wait = 0.0
             status = dict(loss=f"{loss_value:.5g}", lr=f"{lr:.4g}", step=step,
@@ -302,7 +364,8 @@ def main():
             order = list(range(len(partitions)))
             random.Random(seed + epoch).shuffle(order)
             log(metrics, event="epoch_order", epoch=epoch,
-                order=[partitions[index].name for index in order], completed=shard)
+                order=[partitions[index].name for index in order], completed=shard,
+                epoch_elapsed_seconds=epoch_elapsed(), epoch_timing_complete=epoch_timing_complete)
             while shard < len(order):
                 index = order[shard]
                 log(metrics, event="partition", epoch=epoch, shard=shard, source=str(partitions[index]),
@@ -315,7 +378,7 @@ def main():
                     cache.prefetch(val_source)
                 dataset = VideoDataset(staged, kind=kind, split="train", scale=scale,
                                        crop=data_opt["gt_size"], seed=partition_seed,
-                                       limit=args.max_samples)
+                                       limit=args.max_samples, hr_only=bi_device == "cuda")
                 try:
                     stop = train_partition(model, optimizer, scaler, dataset,
                                            batch_size=data_opt["batch_size_per_gpu"], workers=workers,
@@ -339,18 +402,27 @@ def main():
                 dataset = VideoDataset(staged, kind=kind, split="test", scale=scale,
                                        limit=val_opt["max_samples"])
                 try:
-                    psnr = validate(model, dataset, device, val_opt["crop_border"], progress_file)
+                    validation_started = time.monotonic()
+                    psnr, ssim = validate(model, dataset, device, val_opt["crop_border"], progress_file)
                 finally:
                     dataset.close()
                 improved = best is None or psnr > best
                 if improved:
                     best = psnr
-                log(metrics, event="validation", epoch=epoch, step=step, psnr_y=psnr, best_psnr_y=best)
+                validation = dict(epoch=epoch, psnr_y=psnr, ssim_y=ssim,
+                                  validation_seconds=time.monotonic() - validation_started)
+                log(metrics, event="validation", step=step, last_validation=validation,
+                    best_psnr_y=best, **validation)
             scheduler.step()
+            last_epoch = dict(epoch=epoch, seconds=epoch_elapsed(), complete=epoch_timing_complete)
             epoch, shard, batch = epoch + 1, 0, 0
+            epoch_saved_seconds = 0.0
+            epoch_timing_complete = True
+            epoch_started = time.monotonic()
             if improved:
                 save("best.pt")
             save()
+            log(metrics, event="epoch_done", step=step, last_epoch=last_epoch)
     log(metrics, event="done", step=step, best_psnr_y=best)
 
 
