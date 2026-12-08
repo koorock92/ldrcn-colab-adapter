@@ -1,0 +1,34 @@
+name: ldrcn_x4_glskn_attention  # 改倍率、patch 或 AMP 時用新名稱
+manual_seed: 0
+
+network_g:
+  file: models/custom.py
+
+datasets:
+  train:
+    gt_size: 256  # 配合既有 ×4 實驗，HR 256 對應 LR 64
+    bi_device: cpu  # cpu：DataLoader 做 bicubic；cuda：GPU 整批做
+    batch_size_per_gpu: 16  # 每批影片段數
+    num_worker_per_gpu: 4  # 可依 CPU 調成 2 或 4
+    prefetch_factor: 2  # 每個 worker 預取批數，至少 1
+
+train:
+  epochs: 120
+  amp: true  # true：CUDA AMP；false：FP32
+  optim_g:
+    lr: 0.0016
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+  milestones: [100, 110, 120]
+  gamma: 0.5
+  channels_last: false
+  cudnn_benchmark: true
+
+val:
+  epoch_freq: 1
+  max_samples: 32
+  # 預設按模型倍率裁邊，×4 時每邊裁 4 像素。
+
+logger:
+  print_freq: 20
+  save_checkpoint_freq: 200

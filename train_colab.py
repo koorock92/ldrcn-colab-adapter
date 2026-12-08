@@ -1,11 +1,14 @@
 """Train LDRCN on extracted Vimeo or existing RRN LMDB shards."""
 
 import argparse
+from hashlib import sha256
 import json
 from math import ceil
 from pathlib import Path
 import random
+import sys
 import time
+from types import ModuleType
 
 import torch
 from torch.nn import functional as F
@@ -17,6 +20,22 @@ from ldrcn import build_network
 from ldrcn.data import VideoDataset, bicubic_downsample
 from ldrcn.shard_cache import ShardCache
 from ldrcn.y32 import FORMAT as Y32_FORMAT
+
+
+def experiment_model(network_opt):
+    if "file" not in network_opt:
+        return build_network(network_opt), None
+    if set(network_opt) != {"file"}:
+        raise ValueError("For a custom model, network_g should contain only file")
+
+    path = Path(__file__).resolve().parent / network_opt["file"]
+    source = path.read_bytes()
+    # Execute the same source bytes that will be kept with the checkpoint.
+    module = ModuleType(f"ldrcn_custom_{sha256(source).hexdigest()}")
+    module.__file__ = str(path)
+    sys.modules[module.__name__] = module
+    exec(compile(source, str(path), "exec"), module.__dict__)
+    return module.Model(), source
 
 
 def options():
@@ -189,7 +208,6 @@ def main():
         # Older checkpoints did not include the default CPU reader setting.
         data_opt.pop("bi_device", None)
     val_opt = opt["val"]
-    scale = opt["network_g"]["scale"]
     seed = opt["manual_seed"]
     configured_workers = data_opt.pop("num_worker_per_gpu", 2)
     workers = configured_workers if args.workers is None else args.workers
@@ -207,9 +225,17 @@ def main():
         raise ValueError("--amp requires CUDA")
     if bi_device == "cuda" and device.type != "cuda":
         raise ValueError("datasets.train.bi_device: cuda requires CUDA training")
-    model = build_network(opt["network_g"]).to(device)
+    model, model_source = experiment_model(opt["network_g"])
+    scale = model.scale
+    if model_source is not None:
+        if type(scale) is not int or scale < 1:
+            raise ValueError("custom Model.scale must be a positive integer")
+        if data_opt["gt_size"] % scale:
+            raise ValueError("datasets.train.gt_size must be divisible by custom Model.scale")
+        val_opt.setdefault("crop_border", scale)
     if model.input_channels != 1:
         raise ValueError("This trainer expects a one-channel Y model")
+    model.to(device)
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = train_opt["cudnn_benchmark"]
         if train_opt["channels_last"]:
@@ -267,6 +293,8 @@ def main():
     signature = dict(options=opt, kind="lmdb" if kind == "y32" else kind, partitions=signature_paths,
                      manifest=original_manifest,
                      max_samples=args.max_samples, amp=args.amp)
+    if model_source is not None:
+        signature["custom_model_sha256"] = sha256(model_source).hexdigest()
     epoch, shard, batch, step = 1, 0, 0, 0
     best = None
     validation = {}
@@ -280,6 +308,8 @@ def main():
         saved_data_opt = saved_signature["options"]["datasets"]["train"]
         saved_data_opt.pop("num_worker_per_gpu", None)
         saved_data_opt.pop("prefetch_factor", None)
+        if saved_signature.get("custom_model_sha256") != signature.get("custom_model_sha256"):
+            raise ValueError("The custom model source changed. Use a new experiment name to train it.")
         if saved_signature != signature:
             raise ValueError("Resume requires the same resolved experiment settings and data source")
         model.load_state_dict(checkpoint["model"])
@@ -301,6 +331,8 @@ def main():
                 "loader": dict(num_worker_per_gpu=workers, prefetch_factor=prefetch_factor,
                                bi_device=bi_device)}
     (output / "options.yml").write_text(yaml.safe_dump(resolved, sort_keys=False), encoding="utf-8")
+    if model_source is not None:
+        (output / "model_source.py").write_bytes(model_source)
 
     epoch_started = time.monotonic()
 

@@ -11,6 +11,21 @@
 
 正式分片快取需要足以容納全部訓練和驗證分片的本機磁碟。Colab 換 VM 後，分片會逐步重新搬入新 VM，Drive 上的 checkpoint 可繼續使用。
 
+## 修改自己的模型
+
+用 [models/custom.py](models/custom.py) 作為起點。`forward()` 處理一幀，輸入是 LR 影像與上一幀的 state，回傳 SR 影像與下一幀的 state。`forward_sequence()` 在每段影片開始時建立零 state，再把每幀回傳的 state 直接交給下一幀。範例用一個 GLSKN `AttentionBlock` 取代 LDRCN 的 IMDB。
+
+開啟 [自訂模型 Colab 筆記本](https://colab.research.google.com/github/koorock92/ldrcn-colab-adapter/blob/main/notebooks/LDRCN_Custom_Colab_Training.ipynb)。第 3 格已指向下列模型，預設將實驗輸出寫入 Drive 的 `LDRCN/custom_runs`。在本機可使用 [自訂 YAML](options/train_custom.yml)。
+
+```yaml
+network_g:
+  file: models/custom.py
+```
+
+相對路徑以 adapter 資料夾為準。若模型放在 Drive，也可填掛載後的絕對路徑。每個實驗可以指向不同的 `.py`，訓練器會執行該檔並建立 `Model()`，所以只選擇自己信任的檔案。`Model.scale` 決定 BI 下採樣倍率，`Model.input_channels` 為 `1`，`forward_sequence(lr_video)` 回傳 `(sr_video, state)`。自訂設定省略 `val.crop_border` 時，評分裁邊跟模型倍率一致。
+
+改架構後使用新的實驗名稱。輸出資料夾會保存 `model_source.py`，續跑時會核對同一份 Python 原始碼。
+
 ## 正式 Y-only 分片
 
 用 `convert_vimeo_y32.py` 從原本的 LMDB 分片建立獨立的 Y32 資料集。轉檔需要 PyTorch、Pillow、NumPy、lmdb 與 lz4。參數 `--source` 指定原始分片目錄，`--output` 指定完整的 Y-only 輸出，`--scratch` 指定足以暫放單片資料的本機磁碟。`--original-training-root` 指定原 checkpoint 使用的原始 Colab 分片路徑，以保留續訓所需的資料身份。
