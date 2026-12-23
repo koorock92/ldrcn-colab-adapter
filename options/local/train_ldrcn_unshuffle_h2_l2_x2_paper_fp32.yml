@@ -1,0 +1,30 @@
+# Same training policy as train_ldrcn_x2_paper_fp32.yml.
+name: ldrcn_unshuffle_h2_l2_x2_paper_fp32_s0
+manual_seed: 0
+network_g:
+  file: models/ldrcn_unshuffle_h2_l2.py
+datasets:
+  train:
+    gt_size: 128
+    bi_device: cpu
+    batch_size_per_gpu: 16
+    num_worker_per_gpu: 2
+    prefetch_factor: 2
+train:
+  epochs: 120
+  amp: false
+  optim_g:
+    lr: 0.0016
+    betas: [0.9, 0.999]
+    eps: 1.0e-08
+  milestones: [100, 110, 120]
+  gamma: 0.5
+  channels_last: false
+  cudnn_benchmark: true
+val:
+  epoch_freq: 1
+  max_samples: 32
+  crop_border: 2
+logger:
+  print_freq: 20
+  save_checkpoint_freq: 200
